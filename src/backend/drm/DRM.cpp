@@ -385,10 +385,13 @@ std::vector<SP<CDRMBackend>> Aquamarine::CDRMBackend::attempt(SP<CBackend> backe
 Aquamarine::CDRMBackend::~CDRMBackend() {
     stopCommitThread();
 
-    for (auto& conn : connectors) {
-        conn->disconnect();
-        conn.reset();
+    // Disconnect can flush pending commit events across the connector list.
+    // Keep its entries alive until every output has been disconnected.
+    for (const auto& connector : connectors) {
+        if (connector)
+            connector->disconnect();
     }
+    connectors.clear();
 
     if (rendererState.allocator)
         rendererState.allocator->destroyBuffers();
@@ -500,7 +503,7 @@ void Aquamarine::CDRMBackend::emitAsyncCommitEvent(SP<CDRMOutput> output) {
 
 void Aquamarine::CDRMBackend::flushAsyncCommitEvents() {
     for (const auto& connector : connectors) {
-        if (connector->output && connector->output->asyncCommitEventPending)
+        if (connector && connector->output && connector->output->asyncCommitEventPending)
             emitAsyncCommitEvent(connector->output);
     }
 }
