@@ -291,21 +291,23 @@ std::optional<std::vector<std::pair<uint64_t, bool>>> CDRMRenderer::getModsForFo
     mods.resize(len);
     external.resize(len);
 
-    proc.eglQueryDmaBufModifiersEXT(egl.display, format, len, mods.data(), external.data(), &len);
+    if (!proc.eglQueryDmaBufModifiersEXT(egl.display, format, len, mods.data(), external.data(), &len) || len < 0 || len > static_cast<EGLint>(mods.size())) {
+        backend->log(AQ_LOG_ERROR, std::format("EGL: eglQueryDmaBufModifiersEXT failed for format {}", fourccToName(format)));
+        return std::nullopt;
+    }
+    mods.resize(len);
+    external.resize(len);
 
     std::vector<std::pair<uint64_t, bool>> result;
     result.reserve(mods.size());
 
-    bool linearIsExternal = false;
     for (size_t i = 0; i < mods.size(); ++i) {
-        if (external.at(i) && mods.at(i) == DRM_FORMAT_MOD_LINEAR)
-            linearIsExternal = true;
         result.emplace_back(mods.at(i), external.at(i));
     }
 
     // if the driver doesn't mark linear as external, add it. It's allowed unless the driver says otherwise. (e.g. nvidia)
-    if (!linearIsExternal && std::ranges::find(mods, DRM_FORMAT_MOD_LINEAR) == mods.end())
-        result.emplace_back(DRM_FORMAT_MOD_LINEAR, true);
+    if (std::ranges::find(mods, DRM_FORMAT_MOD_LINEAR) == mods.end())
+        result.emplace_back(DRM_FORMAT_MOD_LINEAR, false);
 
     return result;
 }
@@ -315,15 +317,24 @@ void CDRMRenderer::useProgram(GLuint prog) {
         return;
 
     GLCALL(glUseProgram(prog));
+    m_currentProgram = prog;
 }
 
 bool CDRMRenderer::initDRMFormats() {
     std::vector<EGLint> formats;
 
     EGLint              len = 0;
-    proc.eglQueryDmaBufFormatsEXT(egl.display, 0, nullptr, &len);
+    if (!proc.eglQueryDmaBufFormatsEXT(egl.display, 0, nullptr, &len) || len <= 0) {
+        backend->log(AQ_LOG_ERROR, "EGL: Failed to query formats");
+        return false;
+    }
     formats.resize(len);
-    proc.eglQueryDmaBufFormatsEXT(egl.display, len, formats.data(), &len);
+
+    if (!proc.eglQueryDmaBufFormatsEXT(egl.display, len, formats.data(), &len) || len < 0 || len > static_cast<EGLint>(formats.size())) {
+        backend->log(AQ_LOG_ERROR, "EGL: Failed to query formats");
+        return false;
+    }
+    formats.resize(len);
 
     if (formats.empty()) {
         backend->log(AQ_LOG_ERROR, "EGL: Failed to get formats");
@@ -379,6 +390,11 @@ bool CDRMRenderer::initDRMFormats() {
 }
 
 Aquamarine::CDRMRenderer::~CDRMRenderer() {
+    if (egl.lastBlitSync)
+        proc.eglDestroySyncKHR(egl.display, egl.lastBlitSync);
+    if (egl.lastBlitSyncFD >= 0)
+        close(egl.lastBlitSyncFD);
+
     if (egl.display)
         eglMakeCurrent(egl.display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
 
@@ -654,11 +670,21 @@ CEglContextGuard::CEglContextGuard(const CDRMRenderer& renderer_) : renderer(ren
     savedEGLState.draw    = eglGetCurrentSurface(EGL_DRAW);
     savedEGLState.read    = eglGetCurrentSurface(EGL_READ);
 
-    if (!eglMakeCurrent(renderer.egl.display, EGL_NO_SURFACE, EGL_NO_SURFACE, renderer.egl.context))
-        renderer.backend->log(AQ_LOG_WARNING, "CDRMRenderer: setEGL eglMakeCurrent failed");
+    const bool alreadyCurrent = savedEGLState.display == renderer.egl.display && savedEGLState.context == renderer.egl.context && savedEGLState.draw == EGL_NO_SURFACE &&
+        savedEGLState.read == EGL_NO_SURFACE;
+
+    if (!alreadyCurrent) {
+        madeChange = eglMakeCurrent(renderer.egl.display, EGL_NO_SURFACE, EGL_NO_SURFACE, renderer.egl.context);
+
+        if (!madeChange)
+            renderer.backend->log(AQ_LOG_WARNING, "CDRMRenderer: setEGL eglMakeCurrent failed");
+    }
 }
 
 CEglContextGuard::~CEglContextGuard() {
+    if (!madeChange)
+        return; // Skip restore if we didn’t change anything
+
     EGLDisplay dpy = savedEGLState.display ? savedEGLState.display : renderer.egl.display;
 
     // egl can't handle this
@@ -777,9 +803,13 @@ CGLTex CDRMRenderer::glTex(Hyprutils::Memory::CSharedPointer<IBuffer> buffa) {
 
 constexpr GLenum PIXEL_BUFFER_FORMAT = GL_RGBA;
 
-void             CDRMRenderer::readBuffer(Hyprutils::Memory::CSharedPointer<IBuffer> buf, std::span<uint8_t> out) {
+bool             CDRMRenderer::readBuffer(Hyprutils::Memory::CSharedPointer<IBuffer> buf, std::span<uint8_t> out, GLenum format, uint32_t stride, int waitFD) {
     CEglContextGuard eglContext(*this);
-    auto             att = buf->attachments.get<CDRMRendererBufferOutputAttachment>();
+    // Server-side waits only order commands in the current context, not the blitting GPU's context.
+    if (waitFD >= 0 && !CFileDescriptor::isReadable(waitFD))
+        waitOnSync(waitFD);
+
+    auto att = buf->attachments.get<CDRMRendererBufferOutputAttachment>();
     if (!att || att->renderer != self) {
         att = makeShared<CDRMRendererBufferOutputAttachment>(self, nullptr, 0, 0);
         buf->attachments.add(att);
@@ -790,7 +820,7 @@ void             CDRMRenderer::readBuffer(Hyprutils::Memory::CSharedPointer<IBuf
         att->eglImage = createEGLImage(dma);
         if (att->eglImage == EGL_NO_IMAGE_KHR) {
             backend->log(AQ_LOG_ERROR, std::format("EGL (readBuffer): createEGLImage failed: {}", eglGetError()));
-            return;
+            return false;
         }
 
         GLCALL(glGenRenderbuffers(1, &att->rbo));
@@ -804,14 +834,21 @@ void             CDRMRenderer::readBuffer(Hyprutils::Memory::CSharedPointer<IBuf
 
         if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
             backend->log(AQ_LOG_ERROR, std::format("EGL (readBuffer): glCheckFramebufferStatus failed: {}", glGetError()));
-            return;
+            GLCALL(glBindFramebuffer(GL_FRAMEBUFFER, 0));
+            buf->attachments.remove(att);
+            return false;
         }
     }
 
     GLCALL(glBindFramebuffer(GL_FRAMEBUFFER, att->fbo));
-    GLCALL(proc.glReadnPixelsEXT(0, 0, dma.size.x, dma.size.y, GL_RGBA, GL_UNSIGNED_BYTE, out.size(), out.data()));
+    if (stride)
+        GLCALL(glPixelStorei(GL_PACK_ROW_LENGTH, stride / 4));
+    GLCALL(proc.glReadnPixelsEXT(0, 0, dma.size.x, dma.size.y, format, GL_UNSIGNED_BYTE, out.size(), out.data()));
+    if (stride)
+        GLCALL(glPixelStorei(GL_PACK_ROW_LENGTH, 0));
 
     GLCALL(glBindFramebuffer(GL_FRAMEBUFFER, 0));
+    return true;
 }
 
 void CDRMRenderer::waitOnSync(int fd) {
@@ -987,7 +1024,10 @@ CDRMRenderer::SBlitResult CDRMRenderer::blit(SP<IBuffer> from, SP<IBuffer> to, S
 
         if (!intermediateBuf.empty() && primaryRenderer) {
             // Note: this might modify from's output attachment
-            primaryRenderer->readBuffer(from, intermediateBuf);
+            if (!primaryRenderer->readBuffer(from, intermediateBuf, PIXEL_BUFFER_FORMAT, 0, waitFD)) {
+                backend->log(AQ_LOG_ERROR, "EGL (blit): source readback failed for intermediate buffer");
+                return {};
+            }
         }
     }
 
@@ -1002,12 +1042,10 @@ CDRMRenderer::SBlitResult CDRMRenderer::blit(SP<IBuffer> from, SP<IBuffer> to, S
     GLuint      rboID = 0, fboID = 0;
     const auto& toDma = to->dmabuf();
 
-    if (!verifyDestinationDMABUF(toDma)) {
-        backend->log(AQ_LOG_ERROR, "EGL (blit): failed to blit: destination dmabuf unsupported");
-        return {};
-    }
+    const auto  cpuOnly        = to->attachments.get<CDRMRendererBufferCPUOnlyAttachment>();
+    bool        destImportable = !(cpuOnly && cpuOnly->renderer == self) && verifyDestinationDMABUF(toDma);
 
-    {
+    if (destImportable) {
         auto attachment = to->attachments.get<CDRMRendererBufferOutputAttachment>();
         if (attachment && attachment->renderer == self) {
             TRACE(backend->log(AQ_LOG_TRACE, "EGL (blit): To attachment found"));
@@ -1021,26 +1059,92 @@ CDRMRenderer::SBlitResult CDRMRenderer::blit(SP<IBuffer> from, SP<IBuffer> to, S
 
             rboImage = createEGLImage(toDma);
             if (rboImage == EGL_NO_IMAGE_KHR) {
-                backend->log(AQ_LOG_ERROR, std::format("EGL (blit): createEGLImage failed: {}", eglGetError()));
-                return {};
+                backend->log(AQ_LOG_DEBUG, std::format("EGL (blit): createEGLImage failed: {}, will try CPU fallback", eglGetError()));
+                destImportable = false;
+            } else {
+                GLCALL(glGenRenderbuffers(1, &rboID));
+                GLCALL(glBindRenderbuffer(GL_RENDERBUFFER, rboID));
+                GLCALL(proc.glEGLImageTargetRenderbufferStorageOES(GL_RENDERBUFFER, (GLeglImageOES)rboImage));
+                GLCALL(glBindRenderbuffer(GL_RENDERBUFFER, 0));
+
+                GLCALL(glGenFramebuffers(1, &fboID));
+                GLCALL(glBindFramebuffer(GL_FRAMEBUFFER, fboID));
+                GLCALL(glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, rboID));
+
+                if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+                    backend->log(AQ_LOG_DEBUG, std::format("EGL (blit): glCheckFramebufferStatus failed: {}, will try CPU fallback", glGetError()));
+                    glDeleteFramebuffers(1, &fboID);
+                    glDeleteRenderbuffers(1, &rboID);
+                    proc.eglDestroyImageKHR(egl.display, rboImage);
+                    rboImage       = nullptr;
+                    rboID          = 0;
+                    fboID          = 0;
+                    destImportable = false;
+                } else
+                    to->attachments.add(makeShared<CDRMRendererBufferOutputAttachment>(self, rboImage, fboID, rboID));
             }
-
-            GLCALL(glGenRenderbuffers(1, &rboID));
-            GLCALL(glBindRenderbuffer(GL_RENDERBUFFER, rboID));
-            GLCALL(proc.glEGLImageTargetRenderbufferStorageOES(GL_RENDERBUFFER, (GLeglImageOES)rboImage));
-            GLCALL(glBindRenderbuffer(GL_RENDERBUFFER, 0));
-
-            GLCALL(glGenFramebuffers(1, &fboID));
-            GLCALL(glBindFramebuffer(GL_FRAMEBUFFER, fboID));
-            GLCALL(glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, rboID));
-
-            if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
-                backend->log(AQ_LOG_ERROR, std::format("EGL (blit): glCheckFramebufferStatus failed: {}", glGetError()));
-                return {};
-            }
-
-            to->attachments.add(makeShared<CDRMRendererBufferOutputAttachment>(self, rboImage, fboID, rboID));
         }
+    }
+
+    if (!destImportable) {
+        if (!(to->caps() & BUFFER_CAPABILITY_DATAPTR)) {
+            backend->log(AQ_LOG_ERROR, "EGL (blit): destination cannot be imported and has no CPU mapping");
+            return {};
+        }
+
+        if (!cpuOnly || cpuOnly->renderer != self) {
+            backend->log(AQ_LOG_DEBUG, "EGL (blit): destination not renderable, using CPU copy");
+            to->attachments.add(makeShared<CDRMRendererBufferCPUOnlyAttachment>(self));
+        }
+
+        auto [dst, dstFmt, dstLen] = to->beginDataPtr(0);
+        if (!dst) {
+            backend->log(AQ_LOG_ERROR, "EGL (blit): destination beginDataPtr returned null");
+            return {};
+        }
+
+        const bool RGB = dstFmt == DRM_FORMAT_XRGB8888 || dstFmt == DRM_FORMAT_ARGB8888;
+        const bool BGR = dstFmt == DRM_FORMAT_XBGR8888 || dstFmt == DRM_FORMAT_ABGR8888;
+        if (!RGB && !BGR) {
+            backend->log(AQ_LOG_ERROR, std::format("EGL (blit): destination format {} not supported for CPU fallback", fourccToName(dstFmt)));
+            to->endDataPtr();
+            return {};
+        }
+
+        const size_t W      = fromDma.size.x;
+        const size_t H      = fromDma.size.y;
+        const size_t STRIDE = toDma.strides.at(0);
+        if (W == 0 || H == 0 || STRIDE % 4 || STRIDE < W * 4 || dstLen < STRIDE * (H - 1) + W * 4 || (!intermediateBuf.empty() && intermediateBuf.size() < W * H * 4)) {
+            backend->log(AQ_LOG_ERROR, "EGL (blit): buffer sizes invalid for CPU fallback");
+            to->endDataPtr();
+            return {};
+        }
+
+        GLenum readFormat = GL_RGBA;
+        if (!intermediateBuf.empty()) {
+            for (size_t y = 0; y < H; ++y)
+                memcpy(dst + y * STRIDE, intermediateBuf.data() + y * W * 4, W * 4);
+        } else {
+            if (RGB && exts.EXT_read_format_bgra)
+                readFormat = GL_BGRA_EXT;
+
+            if (!readBuffer(from, {dst, dstLen}, readFormat, STRIDE)) {
+                backend->log(AQ_LOG_ERROR, "EGL (blit): source readback failed for CPU fallback");
+                to->endDataPtr();
+                return {};
+            }
+        }
+
+        if (RGB && readFormat == GL_RGBA) {
+            for (size_t y = 0; y < H; ++y) {
+                auto row = (uint32_t*)(dst + y * STRIDE);
+                for (size_t x = 0; x < W; ++x)
+                    row[x] = (row[x] & 0xFF00FF00) | ((row[x] >> 16) & 0xFF) | ((row[x] & 0xFF) << 16);
+            }
+        }
+
+        to->endDataPtr();
+        return {.success = true};
     }
 
     TRACE(backend->log(AQ_LOG_TRACE, std::format("EGL (blit): rboImage 0x{:x}", (uintptr_t)rboImage)));
@@ -1120,7 +1224,7 @@ bool CDRMRenderer::verifyDestinationDMABUF(const SDMABUFAttrs& attrs) {
         if (fmt.modifier != attrs.modifier)
             continue;
 
-        if (fmt.modifier != DRM_FORMAT_INVALID && fmt.external) {
+        if (fmt.modifier != DRM_FORMAT_MOD_INVALID && fmt.external) {
             backend->log(AQ_LOG_ERROR, "EGL (verifyDestinationDMABUF): FAIL, format is external-only");
             return false;
         }
