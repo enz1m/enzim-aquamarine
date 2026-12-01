@@ -1,3 +1,4 @@
+
 #include "aquamarine/output/Output.hpp"
 #include <algorithm>
 #include <aquamarine/backend/DRM.hpp>
@@ -415,25 +416,23 @@ void Aquamarine::CDRMBackend::stopCommitThread() {
     flushAsyncCommitEvents();
     auto RESULTS = commitThread->stopAndDrain();
     for (auto& result : RESULTS) {
-        auto* DATA        = dynamic_cast<CDRMAsyncCommitData*>(result.request->data.get());
-        auto* ATOMIC_IMPL = dynamic_cast<CDRMAtomicImpl*>(impl.get());
-        if (!DATA || !DATA->request || !ATOMIC_IMPL)
+        auto* DATA = dynamic_cast<CDRMAsyncCommitData*>(result.request->data.get());
+        if (!DATA || !DATA->request)
             continue;
 
         const bool SUBMITTED = result.status == CDRMCommitThread::AQ_DRM_COMMIT_THREAD_SUBMITTED;
-        if (SUBMITTED)
+        if (SUBMITTED) {
             DATA->mgpuAcquired = false;
-        ATOMIC_IMPL->finalizeAsync(*DATA->request, DATA->connector, DATA->commitData, SUBMITTED);
-
-        if (SUBMITTED && DATA->connector && DATA->output && DATA->connector->output == DATA->output) {
-            DATA->output->state->internalState.drmFormat = DATA->commitData.outputState.drmFormat;
-            DATA->connector->applyCommit(DATA->commitData);
-            for (const auto& fb : DATA->commitData.retiredFBs)
-                DATA->connector->releaseFBBuffer(fb);
-        }
-
-        if (!SUBMITTED)
+            DATA->request->apply(DATA->commitData);
+            if (DATA->connector && DATA->output && DATA->connector->output == DATA->output) {
+                DATA->connector->applyCommit(DATA->commitData);
+                for (const auto& fb : DATA->commitData.retiredFBs)
+                    DATA->connector->releaseFBBuffer(fb);
+            }
+        } else {
+            DATA->request->rollback(DATA->commitData);
             DATA->rollbackMgpu();
+        }
         DATA->releasePins();
         if (!SUBMITTED && DATA->output && DATA->snapshot)
             DATA->output->state->rearm(*DATA->snapshot);
@@ -512,33 +511,31 @@ void Aquamarine::CDRMBackend::dispatchCommitResults() {
     if (!commitThread || m_pendingAsyncCommitEvents > 0)
         return;
 
-    auto* atomicImpl = dynamic_cast<CDRMAtomicImpl*>(impl.get());
-    auto  results    = commitThread->drainResults();
+    auto results = commitThread->drainResults();
     for (auto& result : results) {
         auto* data = dynamic_cast<CDRMAsyncCommitData*>(result.request->data.get());
-        if (!data || !data->request || !atomicImpl)
+        if (!data || !data->request)
             continue;
 
         const bool SUBMITTED = result.status == CDRMCommitThread::AQ_DRM_COMMIT_THREAD_SUBMITTED;
-        if (SUBMITTED)
-            data->mgpuAcquired = false;
-        atomicImpl->finalizeAsync(*data->request, data->connector, data->commitData, SUBMITTED);
-
         const auto OUTPUT    = data->output;
         const auto CONNECTOR = data->connector;
         const auto CRTC      = CONNECTOR ? CONNECTOR->crtc : nullptr;
 
-        if (SUBMITTED && CONNECTOR && OUTPUT && CONNECTOR->output == OUTPUT) {
-            OUTPUT->state->internalState.drmFormat = data->commitData.outputState.drmFormat;
-            if (data->commitData.committed & COutputState::AQ_OUTPUT_STATE_EXPLICIT_OUT_FENCE)
-                OUTPUT->state->internalState.explicitOutFence = data->commitData.outputState.explicitOutFence;
-            CONNECTOR->applyCommit(data->commitData);
-            for (const auto& fb : data->commitData.retiredFBs)
-                CONNECTOR->releaseFBBuffer(fb);
-        }
-
-        if (!SUBMITTED)
+        if (SUBMITTED) {
+            data->mgpuAcquired = false;
+            data->request->apply(data->commitData);
+            if (CONNECTOR && OUTPUT && CONNECTOR->output == OUTPUT) {
+                if (data->commitData.committed & COutputState::AQ_OUTPUT_STATE_EXPLICIT_OUT_FENCE)
+                    OUTPUT->state->internalState.explicitOutFence = data->commitData.outputState.explicitOutFence;
+                CONNECTOR->applyCommit(data->commitData);
+                for (const auto& fb : data->commitData.retiredFBs)
+                    CONNECTOR->releaseFBBuffer(fb);
+            }
+        } else {
+            data->request->rollback(data->commitData);
             data->rollbackMgpu();
+        }
         data->releasePins();
 
         const bool CURRENT = OUTPUT && result.request->ownerID == OUTPUT->asyncOwnerID && OUTPUT->pendingAsyncCommit == result.request->id;
@@ -592,7 +589,8 @@ void Aquamarine::CDRMBackend::dispatchCommitResults() {
 }
 
 void Aquamarine::CDRMBackend::log(eBackendLogLevel l, const std::string& s) {
-    backend->log(l, s);
+    if (backend)
+        backend->log(l, s);
 }
 
 bool Aquamarine::CDRMBackend::sessionActive() {
@@ -869,7 +867,7 @@ bool Aquamarine::CDRMBackend::initResources() {
 }
 
 bool Aquamarine::CDRMBackend::shouldBlit() {
-    return !!primary;
+    return primary && rendererRequired;
 }
 
 bool Aquamarine::CDRMBackend::initMgpu() {
@@ -905,7 +903,7 @@ bool Aquamarine::CDRMBackend::initMgpu() {
 }
 
 bool Aquamarine::CDRMBackend::updateSecondaryRendererState(DRMFBList* deferred) {
-    if (!backend->ready)
+    if (!backend->ready || !rendererRequired)
         return true;
 
     if (!primary) {
@@ -1135,8 +1133,7 @@ bool Aquamarine::CDRMBackend::registerGPU(SP<CSessionDevice> gpu_, SP<CDRMBacken
     auto drmVerName = drmVer && drmVer->name ? drmVer->name : "unknown";
     driver          = driverFromName(drmVerName);
     if (driver == AQ_BACKEND_GPU_DRIVER_EVDI) {
-        // DisplayLink/evdi exposes KMS without a usable EGL renderer.
-        primary          = {};
+        // DisplayLink/evdi exposes KMS without a usable EGL renderer. Keep primary so its output swapchain stays LINEAR.
         rendererRequired = false;
     }
 
@@ -1718,12 +1715,15 @@ bool Aquamarine::SDRMPlane::init(drmModePlane* plane) {
 
             if (it == formats.end())
                 formats.emplace_back(SDRMFormat{.drmFormat = iter.fmt, .modifiers = {iter.mod}});
-            else
+            else if (std::ranges::find(it->modifiers, iter.mod) == it->modifiers.end())
                 it->modifiers.emplace_back(iter.mod);
         }
 
         drmModeFreePropertyBlob(blob);
     }
+
+    if (props.values.size_hints && type == DRM_PLANE_TYPE_CURSOR)
+        initSizeHints();
 
     for (size_t i = 0; i < backend->crtcs.size(); ++i) {
         uint32_t crtcBit = (1 << i);
@@ -1743,6 +1743,30 @@ bool Aquamarine::SDRMPlane::init(drmModePlane* plane) {
     }
 
     return true;
+}
+
+void Aquamarine::SDRMPlane::initSizeHints() {
+    uint64_t blobID = 0;
+    if (!getDRMProp(backend->gpu->fd, id, props.values.size_hints, &blobID) || !blobID)
+        return;
+
+    auto blob = drmModeGetPropertyBlob(backend->gpu->fd, blobID);
+    if (!blob)
+        return;
+
+    const auto* hints = sc<const drm_plane_size_hint*>(blob->data);
+    const auto  count = blob->length / sizeof(drm_plane_size_hint);
+
+    for (size_t i = 0; i < count; ++i) {
+        const auto& hint = hints[i];
+        if (!hint.width || !hint.height)
+            continue;
+
+        sizeHints.sizes.emplace_back(hint.width, hint.height);
+        backend->backend->log(AQ_LOG_DEBUG, std::format("drm: Plane {} has size hint {}x{}", id, hint.width, hint.height));
+    }
+
+    drmModeFreePropertyBlob(blob);
 }
 
 SP<SDRMCRTC> Aquamarine::SDRMConnector::getCurrentCRTC(const drmModeConnector* connector) {
@@ -1969,7 +1993,7 @@ IOutput::SParsedEDID Aquamarine::SDRMConnector::parseEDID(std::vector<uint8_t> d
         TRACE(backend->backend->log(AQ_LOG_TRACE,
                                     std::format("EDID: chromaticity coords {},{} {},{} {},{} {},{}", parsed.chromaticityCoords->red.x, parsed.chromaticityCoords->red.y,
                                                 parsed.chromaticityCoords->green.x, parsed.chromaticityCoords->green.y, parsed.chromaticityCoords->blue.x,
-                                                parsed.chromaticityCoords->blue.y, parsed.chromaticityCoords->white.y, parsed.chromaticityCoords->white.y)));
+                                                parsed.chromaticityCoords->blue.y, parsed.chromaticityCoords->white.x, parsed.chromaticityCoords->white.y)));
     }
 
     const auto* hdr_static_metadata = di_info_get_hdr_static_metadata(info);
@@ -1980,6 +2004,7 @@ IOutput::SParsedEDID Aquamarine::SDRMConnector::parseEDID(std::vector<uint8_t> d
             .desiredMaxFrameAverageLuminance = hdr_static_metadata->desired_content_max_frame_avg_luminance,
             .desiredContentMinLuminance      = hdr_static_metadata->desired_content_min_luminance,
             .supportsPQ                      = hdr_static_metadata->pq,
+            .supportsHLG                     = hdr_static_metadata->hlg,
         };
     }
 
@@ -2130,6 +2155,9 @@ void Aquamarine::SDRMConnector::connect(drmModeConnector* connector) {
     status = DRM_MODE_CONNECTED;
 
     recheckCRTCProps();
+
+    // invalidate any stale state
+    invalidateFrame();
 
     if (!backend->backend->ready)
         return;
@@ -2286,6 +2314,7 @@ void Aquamarine::SDRMConnector::applyCommit(SDRMConnectorCommitData& data) {
         auto bk = backend.lock();
         if (bk) {
             bk->backend->log(AQ_LOG_DEBUG, std::format("drm: Connector {} enabledState changed {} -> {}", szName, wasEnabled, output->enabledState));
+            bk->recheckCRTCs();
             auto weak = bk->self;
             bk->backend->addIdleEvent(makeShared<std::function<void(void)>>([weak] {
                 auto b = weak.lock();
@@ -2425,8 +2454,6 @@ bool Aquamarine::CDRMOutput::test() {
     const auto QUEUE_KEY = connector->crtc->id;
     if (pendingAsyncCommit)
         backend->cancelAsyncOutput(this, true);
-    if (pendingAsyncCommit)
-        return false;
     if (!backend->pauseCommitQueue(QUEUE_KEY))
         return false;
     CScopeGuard resume([this, QUEUE_KEY] { backend->resumeCommitQueue(QUEUE_KEY); });
@@ -2519,6 +2546,11 @@ bool Aquamarine::CDRMOutput::prepareAsyncCommitData(const COutputState::CSnapsho
         drmFB = CDRMFB::create(NEW_BUFFER, backend, nullptr);
     } else
         drmFB = CDRMFB::create(STATE.buffer, backend, nullptr);
+
+    if (!drmFB && backend->driver == AQ_BACKEND_GPU_DRIVER_EVDI) {
+        requiresSync = true;
+        return false;
+    }
 
     if (!drmFB || drmFB->dead) {
         backend->log(AQ_LOG_ERROR, "drm: Asynchronous commit buffer failed to import to KMS");
@@ -2628,7 +2660,8 @@ bool Aquamarine::CDRMOutput::commitState(bool onlyTest) {
         return false;
     }
 
-    if ((COMMITTED & COutputState::eOutputStateProperties::AQ_OUTPUT_STATE_BUFFER) && STATE.buffer->attachments.has<CDRMBufferUnimportable>()) {
+    if ((COMMITTED & COutputState::eOutputStateProperties::AQ_OUTPUT_STATE_BUFFER) && STATE.buffer->attachments.has<CDRMBufferUnimportable>() &&
+        backend->driver != AQ_BACKEND_GPU_DRIVER_EVDI) {
         TRACE(backend->backend->log(AQ_LOG_TRACE, "drm: Cannot commit a KMS-unimportable buffer."));
         return false;
     }
@@ -2692,6 +2725,33 @@ bool Aquamarine::CDRMOutput::commitState(bool onlyTest) {
             blittedFB = LAST;
     }
 
+    auto nextMgpuBuffer = [&](SP<IAllocator> allocator) -> SP<IBuffer> {
+        if (!mgpu.swapchain) {
+            TRACE(backend->backend->log(AQ_LOG_TRACE, "drm: No swapchain for blit, creating"));
+            mgpu.swapchain = CSwapchain::create(allocator, backend.lock());
+        }
+
+        auto OPTIONS = swapchain->currentOptions();
+        auto bufDma  = STATE.buffer->dmabuf();
+        OPTIONS.size = STATE.buffer->size;
+        if (OPTIONS.format == DRM_FORMAT_INVALID)
+            OPTIONS.format = bufDma.format;
+        OPTIONS.multigpu = false; // this is not a shared swapchain, and additionally, don't make it linear, nvidia would be mad
+        OPTIONS.cursor   = false;
+        OPTIONS.scanout  = true;
+        if (OPTIONS.length == 0) // releaseMgpuResources() cleared the swapchain and we committed without updating it.
+            OPTIONS.length = 2;
+        if (!mgpu.swapchain->reconfigure(OPTIONS)) {
+            backend->backend->log(AQ_LOG_ERROR, "drm: Backend requires blit, but the mgpu swapchain failed reconfiguring");
+            return nullptr;
+        }
+
+        auto buf = mgpu.swapchain->next(nullptr);
+        if (!buf)
+            backend->backend->log(AQ_LOG_ERROR, "drm: Backend requires blit, but the mgpu swapchain has no buffer");
+        return buf;
+    };
+
     if (STATE.buffer && STATE.enabled) {
         TRACE(backend->backend->log(AQ_LOG_TRACE, "drm: Committed a buffer, updating state"));
 
@@ -2710,31 +2770,9 @@ bool Aquamarine::CDRMOutput::commitState(bool onlyTest) {
 
             TRACE(backend->backend->log(AQ_LOG_TRACE, "drm: Backend requires blit, blitting"));
 
-            if (!mgpu.swapchain) {
-                TRACE(backend->backend->log(AQ_LOG_TRACE, "drm: No swapchain for blit, creating"));
-                mgpu.swapchain = CSwapchain::create(backend->rendererState.allocator, backend.lock());
-            }
-
-            auto OPTIONS = swapchain->currentOptions();
-            auto bufDma  = STATE.buffer->dmabuf();
-            OPTIONS.size = STATE.buffer->size;
-            if (OPTIONS.format == DRM_FORMAT_INVALID)
-                OPTIONS.format = bufDma.format;
-            OPTIONS.multigpu = false; // this is not a shared swapchain, and additionally, don't make it linear, nvidia would be mad
-            OPTIONS.cursor   = false;
-            OPTIONS.scanout  = true;
-            if (OPTIONS.length == 0) // releaseMgpuResources() cleared the swapchain and we committed without updating it.
-                OPTIONS.length = 2;
-            if (!mgpu.swapchain->reconfigure(OPTIONS)) {
-                backend->backend->log(AQ_LOG_ERROR, "drm: Backend requires blit, but the mgpu swapchain failed reconfiguring");
+            auto NEWAQBUF = nextMgpuBuffer(backend->rendererState.allocator);
+            if (!NEWAQBUF)
                 return false;
-            }
-
-            auto NEWAQBUF = mgpu.swapchain->next(nullptr);
-            if (!NEWAQBUF) {
-                backend->backend->log(AQ_LOG_ERROR, "drm: Backend requires blit, but the mgpu swapchain has no buffer");
-                return false;
-            }
 
             SP<Aquamarine::CDRMRenderer> primaryRenderer;
             if (backend->primary)
@@ -2755,8 +2793,43 @@ bool Aquamarine::CDRMOutput::commitState(bool onlyTest) {
                 data.outputState.explicitInFence = -1;
 
             drmFB = CDRMFB::create(NEWAQBUF, backend, nullptr); // will return attachment if present
-        } else
-            drmFB = CDRMFB::create(STATE.buffer, backend, nullptr); // will return attachment if present
+        } else {
+            const bool EVDI = backend->driver == AQ_BACKEND_GPU_DRIVER_EVDI;
+
+            if (!(EVDI && backend->cpuCopyFallback))
+                drmFB = CDRMFB::create(STATE.buffer, backend, nullptr); // will return attachment if present
+
+            if (!drmFB && EVDI && backend->dumbAllocator) {
+                if (!backend->cpuCopyFallback) {
+                    backend->backend->log(AQ_LOG_DEBUG, std::format("drm: direct KMS import of primary buffer failed on {}, switching to dumb-buffer CPU copy", backend->gpuName));
+                    backend->cpuCopyFallback = true;
+                }
+
+                SP<CDRMRenderer> primaryRenderer = backend->primary ? backend->primary->rendererState.renderer : nullptr;
+                if (!primaryRenderer) {
+                    backend->backend->log(AQ_LOG_ERROR, "drm: evdi CPU copy requires a primary renderer");
+                    return false;
+                }
+
+                auto NEWAQBUF = nextMgpuBuffer(backend->dumbAllocator);
+                if (!NEWAQBUF)
+                    return false;
+
+                auto blitResult = primaryRenderer->blit(STATE.buffer, NEWAQBUF, nullptr,
+                                                        (COMMITTED & COutputState::eOutputStateProperties::AQ_OUTPUT_STATE_EXPLICIT_IN_FENCE) ? STATE.explicitInFence : -1);
+                if (!blitResult.success) {
+                    backend->backend->log(AQ_LOG_ERROR, "drm: evdi: primary blit into dumb buffer failed");
+                    return false;
+                }
+
+                if (blitResult.syncFD.has_value() && (COMMITTED & COutputState::eOutputStateProperties::AQ_OUTPUT_STATE_EXPLICIT_IN_FENCE))
+                    data.outputState.explicitInFence = blitResult.syncFD.value();
+                else
+                    data.outputState.explicitInFence = -1;
+
+                drmFB = CDRMFB::create(NEWAQBUF, backend, nullptr);
+            }
+        }
 
         if (!drmFB) {
             backend->backend->log(AQ_LOG_ERROR, "drm: Buffer failed to import to KMS");
@@ -2933,6 +3006,12 @@ bool Aquamarine::CDRMOutput::setCursor(SP<IBuffer> buffer, const Vector2D& hotsp
         SP<CDRMFB> fb;
 
         if (backend->primary) {
+            if (!backend->rendererRequired) {
+                TRACE(backend->backend->log(AQ_LOG_TRACE, "drm: backend has no renderer, no cursor plane"));
+                setCursorVisible(false);
+                return false;
+            }
+
             TRACE(backend->backend->log(AQ_LOG_TRACE, "drm: Backend requires cursor blit, blitting"));
 
             if (!backend->rendererState.renderer || !backend->rendererState.allocator) {
@@ -3062,6 +3141,13 @@ Vector2D Aquamarine::CDRMOutput::cursorPlaneSize() {
     return backend->drmProps.cursorSize;
 }
 
+const SCursorPlaneSizeHints& Aquamarine::CDRMOutput::cursorPlaneSizeHints() const {
+    if (!connector->crtc || !connector->crtc->cursor)
+        return IOutput::cursorPlaneSizeHints();
+
+    return connector->crtc->cursor->sizeHints;
+}
+
 bool Aquamarine::CDRMOutput::hasCursorPlane() const {
     return connector->status == DRM_MODE_CONNECTED && connector->crtc && connector->crtc->cursor && !connector->crtc->cursor->formats.empty();
 }
@@ -3114,6 +3200,10 @@ uint32_t Aquamarine::CDRMOutput::commitCapabilities() const {
     if (!backend || !backend->commitThread || !backend->atomic)
         return 0;
 
+    // queued commits only do direct imports, the evdi CPU copy goes through commitState
+    if (backend->cpuCopyFallback)
+        return 0;
+
     uint32_t capabilities = AQ_OUTPUT_COMMIT_CAPABILITY_QUEUED | AQ_OUTPUT_COMMIT_CAPABILITY_TIMED;
     if (connector->canDoVrr)
         capabilities |= AQ_OUTPUT_COMMIT_CAPABILITY_VRR;
@@ -3153,7 +3243,7 @@ Aquamarine::IOutput::SCommitSubmission Aquamarine::CDRMOutput::commitAsync(const
     if (!STATE.buffer || !STATE.enabled || STATE.drmFormat == DRM_FORMAT_INVALID)
         return {.error = EINVAL};
     if (STATE.buffer->attachments.has<CDRMBufferUnimportable>())
-        return {.error = EINVAL};
+        return {.error = backend->driver == AQ_BACKEND_GPU_DRIVER_EVDI ? ENOTSUP : EINVAL};
     if (STATE.adaptiveSync && !(CAPABILITIES & AQ_OUTPUT_COMMIT_CAPABILITY_VRR))
         return {.error = ENOTSUP};
     if (STATE.presentationMode == AQ_OUTPUT_PRESENTATION_IMMEDIATE && !(CAPABILITIES & AQ_OUTPUT_COMMIT_CAPABILITY_TEARING))
@@ -3225,7 +3315,7 @@ Aquamarine::IOutput::SCommitSubmission Aquamarine::CDRMOutput::commitAsync(const
     if (!COMMIT_ID) {
         auto* failedData = dynamic_cast<CDRMAsyncCommitData*>(request->data.get());
         if (failedData) {
-            atomicImpl->finalizeAsync(*failedData->request, connector, failedData->commitData, false);
+            failedData->request->rollback(failedData->commitData);
             failedData->rollbackMgpu();
             failedData->releasePins();
         }
@@ -3448,10 +3538,10 @@ void Aquamarine::CDRMFB::drop() {
 
     dropped = true;
 
+    closeHandles();
+
     if (!id)
         return;
-
-    closeHandles();
 
     TRACE(backend->backend->log(AQ_LOG_TRACE, std::format("drm: dropping buffer {}", id)));
 

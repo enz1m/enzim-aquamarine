@@ -160,6 +160,15 @@ bool Aquamarine::CBackend::start() {
         return failed;
     });
 
+    // a nested backend gets input from the parent, a session without DRM is useless there
+    const bool HAS_DRM     = std::ranges::any_of(implementations, [](const auto& i) { return i->type() == AQ_BACKEND_DRM; });
+    const bool HAS_WAYLAND = std::ranges::any_of(implementations, [](const auto& i) { return i->type() == AQ_BACKEND_WAYLAND; });
+
+    if (session && !HAS_DRM && HAS_WAYLAND) {
+        log(AQ_LOG_DEBUG, "Nested without DRM, dropping the session");
+        session.reset();
+    }
+
     // TODO: obviously change this when (if) we add different allocators.
     for (auto const& b : implementations) {
         if (b->drmFD() >= 0) {

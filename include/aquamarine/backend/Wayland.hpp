@@ -76,6 +76,7 @@ namespace Aquamarine {
         void                                                                     commitInitialState();
         void                                                                     onFrameDone();
         void                                                                     onEnter(Hyprutils::Memory::CSharedPointer<CCWlPointer> pointer, uint32_t serial);
+        void                                                                     applyConfigure();
 
         // frame loop — unified scheduler shared with DRM. See CFrameScheduler.
         CFrameScheduler                                              sched;
@@ -101,6 +102,8 @@ namespace Aquamarine {
             Hyprutils::Memory::CSharedPointer<CCXdgToplevel> xdgToplevel;
             Hyprutils::Memory::CSharedPointer<CCWlCallback>  frameCallback;
             Hyprutils::Math::Vector2D                        surfaceSize;
+            Hyprutils::Math::Vector2D                        pendingSize;
+            bool                                             announced = false;
         } waylandState;
 
         friend class CWaylandBackend;
