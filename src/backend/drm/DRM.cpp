@@ -386,8 +386,7 @@ std::vector<SP<CDRMBackend>> Aquamarine::CDRMBackend::attempt(SP<CBackend> backe
 Aquamarine::CDRMBackend::~CDRMBackend() {
     stopCommitThread();
 
-    // Disconnect can flush pending commit events across the connector list.
-    // Keep its entries alive until every output has been disconnected.
+    // Disconnect can flush pending commits on any connector, so keep them all alive until it completes.
     for (const auto& connector : connectors) {
         if (connector)
             connector->disconnect();
@@ -2061,7 +2060,6 @@ void Aquamarine::SDRMConnector::connect(drmModeConnector* connector) {
     output            = SP<CDRMOutput>(new CDRMOutput(szName, backend, self.lock()));
     output->self      = output;
     output->connector = self.lock();
-    // A connector without a CRTC cannot scan out until one is assigned.
     if (!crtc)
         output->scanoutDisabled = true;
 

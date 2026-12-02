@@ -198,7 +198,7 @@ bool Aquamarine::CWaylandBackend::createOutput(const std::string& szName) {
     o->self = o;
     if (backend->ready)
         o->swapchain = CSwapchain::create(backend->primaryAllocator, self.lock());
-    // Send the new toplevel now: the output is announced once the parent configures it.
+    // The parent must configure the toplevel before the output is announced.
     wl_display_flush(waylandState.display);
     return true;
 }
