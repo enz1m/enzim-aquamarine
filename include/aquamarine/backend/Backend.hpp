@@ -148,6 +148,9 @@ namespace Aquamarine {
         // called when a new DRM card is hotplugged
         void onNewGpu(std::string path);
 
+        // Refresh DRM connectors after system sleep even when the seat stays active.
+        void recheckDrmOutputsAfterResume();
+
         struct {
             Hyprutils::Signal::CSignalT<Hyprutils::Memory::CSharedPointer<IOutput>>     newOutput;
             Hyprutils::Signal::CSignalT<Hyprutils::Memory::CSharedPointer<IPointer>>    newPointer;

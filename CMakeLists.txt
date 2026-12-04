@@ -168,6 +168,13 @@ add_test(
   COMMAND commitThread "commitThread")
 add_dependencies(tests commitThread)
 
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(drmConnectorProbe "tests/DrmConnectorProbe.cpp")
+  target_link_libraries(drmConnectorProbe PRIVATE PkgConfig::deps aquamarine)
+  add_test(NAME "drmConnectorProbe" COMMAND drmConnectorProbe)
+  add_dependencies(tests drmConnectorProbe)
+endif()
+
 # Installation
 install(TARGETS aquamarine)
 install(DIRECTORY "include/aquamarine" DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})

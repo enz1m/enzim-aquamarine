@@ -99,6 +99,10 @@ static udev_enumerate* enumDRMCards(udev* udev) {
     return enumerate;
 }
 
+static bool isFixedPanel(uint32_t connectorType) {
+    return connectorType == DRM_MODE_CONNECTOR_eDP || connectorType == DRM_MODE_CONNECTOR_LVDS || connectorType == DRM_MODE_CONNECTOR_DSI;
+}
+
 static int gpuNumBuiltinPanels(const SP<CSessionDevice> gpu) {
     auto resources = drmModeGetResources(gpu->fd);
     if (!resources)
@@ -110,8 +114,7 @@ static int gpuNumBuiltinPanels(const SP<CSessionDevice> gpu) {
         if (!drmConn)
             continue;
 
-        if (drmConn->connection == DRM_MODE_CONNECTED &&
-            (drmConn->connector_type == DRM_MODE_CONNECTOR_LVDS || drmConn->connector_type == DRM_MODE_CONNECTOR_eDP || drmConn->connector_type == DRM_MODE_CONNECTOR_DSI))
+        if (drmConn->connection == DRM_MODE_CONNECTED && isFixedPanel(drmConn->connector_type))
             num++;
 
         drmModeFreeConnector(drmConn);
@@ -1213,8 +1216,8 @@ void Aquamarine::CDRMBackend::markRedundantTiles() {
     }
 }
 
-void Aquamarine::CDRMBackend::recheckOutputs() {
-    scanConnectors();
+void Aquamarine::CDRMBackend::recheckOutputs(bool probeSinks) {
+    scanConnectors(probeSinks);
     markRedundantTiles();
 
     // disconnect now to possibly free up crtcs
@@ -1245,9 +1248,10 @@ void Aquamarine::CDRMBackend::recheckOutputs() {
 
             auto drmConn = drmModeGetConnector(gpu->fd, conn->id);
 
-            // ??? was valid 5 sec ago...
-            if (!drmConn) {
-                backend->log(AQ_LOG_ERROR, std::format("drm: Connector {} couldn't be connected, drm connector id is no longer valid??", conn->szName));
+            if (!drmConn || drmConn->connection != DRM_MODE_CONNECTED) {
+                if (drmConn)
+                    drmModeFreeConnector(drmConn);
+                backend->log(AQ_LOG_DEBUG, std::format("drm: Connector {} no longer connected", conn->szName));
                 continue;
             }
 
@@ -1260,7 +1264,7 @@ void Aquamarine::CDRMBackend::recheckOutputs() {
         backend->log(AQ_LOG_ERROR, std::format("drm: Failed to update renderer state for {}", gpu->path));
 }
 
-void Aquamarine::CDRMBackend::scanConnectors() {
+void Aquamarine::CDRMBackend::scanConnectors(bool probeSinks) {
     backend->log(AQ_LOG_DEBUG, std::format("drm: Scanning connectors for {}", gpu->path));
 
     auto resources = drmModeGetResources(gpu->fd);
@@ -1272,8 +1276,15 @@ void Aquamarine::CDRMBackend::scanConnectors() {
     for (int i = 0; i < resources->count_connectors; ++i) {
         uint32_t          connectorID = resources->connectors[i];
 
+        const auto        it = std::ranges::find_if(connectors, [connectorID](const auto& e) { return e->id == connectorID; });
         SP<SDRMConnector> conn;
-        auto              drmConn = drmModeGetConnector(gpu->fd, connectorID);
+        const bool        useCached = !probeSinks && it != connectors.end() && isFixedPanel((*it)->type) && (*it)->output;
+        auto              drmConn   = useCached ? drmModeGetConnectorCurrent(gpu->fd, connectorID) : nullptr;
+        if (!drmConn || drmConn->connection != DRM_MODE_CONNECTED || drmConn->count_modes == 0) {
+            if (drmConn)
+                drmModeFreeConnector(drmConn);
+            drmConn = drmModeGetConnector(gpu->fd, connectorID);
+        }
 
         backend->log(AQ_LOG_DEBUG, std::format("drm: Scanning connector id {}", connectorID));
 
@@ -1282,7 +1293,6 @@ void Aquamarine::CDRMBackend::scanConnectors() {
             continue;
         }
 
-        auto it = std::ranges::find_if(connectors, [connectorID](const auto& e) { return e->id == connectorID; });
         if (it == connectors.end()) {
             backend->log(AQ_LOG_DEBUG, std::format("drm: Initializing connector id {}", connectorID));
             conn          = connectors.emplace_back(SP<SDRMConnector>(new SDRMConnector()));
@@ -1813,7 +1823,8 @@ bool Aquamarine::SDRMConnector::init(drmModeConnector* connector) {
     if (props.values.Colorspace)
         getDRMConnectorColorspace(backend->gpu->fd, props.values.Colorspace, &colorspace);
 
-    auto name = drmModeGetConnectorTypeName(connector->connector_type);
+    type = connector->connector_type;
+    auto name = drmModeGetConnectorTypeName(type);
     if (!name)
         name = "ERROR";
 
@@ -2314,10 +2325,11 @@ void Aquamarine::SDRMConnector::applyCommit(SDRMConnectorCommitData& data) {
             bk->backend->log(AQ_LOG_DEBUG, std::format("drm: Connector {} enabledState changed {} -> {}", szName, wasEnabled, output->enabledState));
             bk->recheckCRTCs();
             auto weak = bk->self;
+            // An output enable change can free a CRTC. Reprobe sinks that may have changed.
             bk->backend->addIdleEvent(makeShared<std::function<void(void)>>([weak] {
                 auto b = weak.lock();
                 if (b)
-                    b->recheckOutputs();
+                    b->recheckOutputs(false);
             }));
         }
     }

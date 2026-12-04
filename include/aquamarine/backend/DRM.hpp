@@ -382,6 +382,7 @@ namespace Aquamarine {
         std::string                                    szName;
         drmModeConnection                              status       = DRM_MODE_DISCONNECTED;
         uint32_t                                       id           = 0;
+        uint32_t                                       type         = DRM_MODE_CONNECTOR_Unknown;
         std::array<uint64_t, 2>                        maxBpcBounds = {0, 0};
         Hyprutils::Memory::CSharedPointer<SDRMCRTC>    crtc;
         int32_t                                        refresh       = 0;
@@ -513,10 +514,10 @@ namespace Aquamarine {
         bool     updateSecondaryRendererState(DRMFBList* retired = nullptr);
         bool     grabFormats();
         bool     shouldBlit();
-        void     scanConnectors();
+        void     scanConnectors(bool probeSinks);
         void     scanLeases();
         void     restoreAfterVT();
-        void     recheckOutputs();
+        void     recheckOutputs(bool probeSinks = true);
         void     recheckCRTCs();
         void     markRedundantTiles();
         void     buildGlFormats(const std::vector<SGLFormat>& fmts);

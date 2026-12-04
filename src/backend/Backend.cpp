@@ -272,6 +272,17 @@ const std::vector<SP<IBackendImplementation>>& Aquamarine::CBackend::getImplemen
     return implementations;
 }
 
+void Aquamarine::CBackend::recheckDrmOutputsAfterResume() {
+    if (!session || !session->active)
+        return;
+
+    const auto backends = implementations;
+    for (const auto& implementation : backends) {
+        if (implementation->type() == AQ_BACKEND_DRM)
+            static_cast<CDRMBackend*>(implementation.get())->recheckOutputs(false);
+    }
+}
+
 bool Aquamarine::CBackend::canConfirmPrivatePresentation() const {
     return std::ranges::none_of(implementations, [](const auto& implementation) {
         const auto* nested = dynamic_cast<const CWaylandBackend*>(implementation.get());
