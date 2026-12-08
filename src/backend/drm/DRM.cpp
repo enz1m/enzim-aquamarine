@@ -7,6 +7,8 @@
 #include <aquamarine/allocator/GBM.hpp>
 #include <aquamarine/allocator/DRMDumb.hpp>
 #include <cstdint>
+#include <cstdlib>
+#include <string_view>
 #include <format>
 #include <hyprutils/math/Mat3x3.hpp>
 #include <hyprutils/memory/Atomic.hpp>
@@ -389,10 +391,13 @@ std::vector<SP<CDRMBackend>> Aquamarine::CDRMBackend::attempt(SP<CBackend> backe
 Aquamarine::CDRMBackend::~CDRMBackend() {
     stopCommitThread();
 
+    // A public kiosk can leave its scanout in place for the next display owner.
+    const auto* retain        = std::getenv("AQ_DRM_RETAIN_SCANOUT");
+    const bool  disableOutput = !retain || std::string_view(retain) != "1";
     // Disconnect can flush pending commits on any connector, so keep them all alive until it completes.
     for (const auto& connector : connectors) {
         if (connector)
-            connector->disconnect();
+            connector->disconnect(disableOutput);
     }
     connectors.clear();
 
@@ -2184,7 +2189,7 @@ void Aquamarine::SDRMConnector::connect(drmModeConnector* connector) {
     output->scheduleFrame(IOutput::AQ_SCHEDULE_NEW_CONNECTOR);
 }
 
-void Aquamarine::SDRMConnector::disconnect() {
+void Aquamarine::SDRMConnector::disconnect(bool disableOutput) {
     if (!output) {
         if (backend && backend->backend)
             backend->backend->log(AQ_LOG_DEBUG, std::format("drm: Not disconnecting connector {} because it's already disconnected", szName));
@@ -2196,7 +2201,7 @@ void Aquamarine::SDRMConnector::disconnect() {
 
     // normal output commits reject disconnected connectors, so disable KMS
     // directly before releasing the output and its framebuffer references.
-    if (crtc && backend->backend->session && backend->backend->session->active && output->enabledState) {
+    if (disableOutput && crtc && backend->backend->session && backend->backend->session->active && output->enabledState) {
         const auto QUEUE_KEY = crtc->id;
         if (backend->pauseCommitQueue(QUEUE_KEY)) {
             CScopeGuard             resume([this, QUEUE_KEY] { backend->resumeCommitQueue(QUEUE_KEY); });

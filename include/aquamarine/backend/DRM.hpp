@@ -361,7 +361,7 @@ namespace Aquamarine {
 
         bool                                           init(drmModeConnector* connector);
         void                                           connect(drmModeConnector* connector);
-        void                                           disconnect();
+        void                                           disconnect(bool disableOutput = true);
         Hyprutils::Memory::CSharedPointer<SDRMCRTC>    getCurrentCRTC(const drmModeConnector* connector);
         drmModeModeInfo*                               getCurrentMode();
         IOutput::SParsedEDID                           parseEDID(std::vector<uint8_t> data);
