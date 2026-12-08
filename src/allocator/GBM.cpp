@@ -242,10 +242,23 @@ Aquamarine::CGBMBuffer::CGBMBuffer(const SAllocatorBufferParams& params, Hypruti
                                         drmModifierToName(attrs.modifier)));
 
     if (params.scanout && !MULTIGPU && swapchain->backendImpl->type() == AQ_BACKEND_DRM) {
+        const auto color = params.cursor ? std::nullopt : drmColorFromEnvironment("AQ_DRM_START_COLOR");
+        if (color && (attrs.format == DRM_FORMAT_XRGB8888 || attrs.format == DRM_FORMAT_XBGR8888)) {
+            const auto [pixels, format, bytes] = beginDataPtr(GBM_BO_TRANSFER_WRITE);
+            if (pixels) {
+                uint32_t packed = *color;
+                if (attrs.format == DRM_FORMAT_XBGR8888)
+                    packed = ((packed & 0x0000ff) << 16) | (packed & 0x00ff00) | ((packed & 0xff0000) >> 16);
+                std::fill_n(reinterpret_cast<uint32_t*>(pixels), bytes / sizeof(uint32_t), 0xff000000U | packed);
+                endDataPtr();
+                return;
+            }
+        }
+
         // clear the buffer using the DRM renderer to avoid uninitialized mem
         auto impl = (CDRMBackend*)swapchain->backendImpl.get();
         if (impl->rendererState.renderer)
-            impl->rendererState.renderer->clearBuffer(this);
+            impl->rendererState.renderer->clearBuffer(this, color.value_or(0));
     }
 }
 

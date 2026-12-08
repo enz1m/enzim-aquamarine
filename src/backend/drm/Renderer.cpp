@@ -928,7 +928,7 @@ int CDRMRenderer::recreateBlitSync() {
     return fd;
 }
 
-void CDRMRenderer::clearBuffer(IBuffer* buf) {
+void CDRMRenderer::clearBuffer(IBuffer* buf, uint32_t color) {
     CEglContextGuard eglContext(*this);
     const auto&      dmabuf = buf->dmabuf();
     GLuint           rboID = 0, fboID = 0;
@@ -958,9 +958,12 @@ void CDRMRenderer::clearBuffer(IBuffer* buf) {
 
     TRACE(backend->log(AQ_LOG_TRACE, std::format("EGL (clear): fbo {} rbo {}", fboID, rboID)));
 
-    glClearColor(0.F, 0.F, 0.F, 1.F);
+    glClearColor(((color >> 16) & 0xff) / 255.F, ((color >> 8) & 0xff) / 255.F, (color & 0xff) / 255.F, 1.F);
     glClear(GL_COLOR_BUFFER_BIT);
-    glFlush();
+    if (color)
+        glFinish();
+    else
+        glFlush();
 
     GLCALL(glBindFramebuffer(GL_FRAMEBUFFER, 0));
     GLCALL(glBindRenderbuffer(GL_RENDERBUFFER, 0));

@@ -523,6 +523,7 @@ namespace Aquamarine {
         void     buildGlFormats(const std::vector<SGLFormat>& fmts);
         bool     initCommitThread();
         void     stopCommitThread();
+        bool     paintExitColor(const Hyprutils::Memory::CSharedPointer<SDRMConnector>& connector, uint32_t color);
         void     cancelAsyncOutput(CDRMOutput* output, bool renewOwner = false);
         void     emitAsyncCommitEvent(Hyprutils::Memory::CSharedPointer<CDRMOutput> output);
         void     flushAsyncCommitEvents();

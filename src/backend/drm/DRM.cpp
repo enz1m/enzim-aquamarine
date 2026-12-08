@@ -6,6 +6,7 @@
 #include <aquamarine/backend/drm/Atomic.hpp>
 #include <aquamarine/allocator/GBM.hpp>
 #include <aquamarine/allocator/DRMDumb.hpp>
+#include <charconv>
 #include <cstdint>
 #include <cstdlib>
 #include <string_view>
@@ -388,16 +389,32 @@ std::vector<SP<CDRMBackend>> Aquamarine::CDRMBackend::attempt(SP<CBackend> backe
     return backends;
 }
 
+std::optional<uint32_t> Aquamarine::drmColorFromEnvironment(const char* key) {
+    const auto* value = std::getenv(key);
+    if (!value || std::string_view(value).size() != 6)
+        return std::nullopt;
+
+    uint32_t   color  = 0;
+    const auto parsed = std::from_chars(value, value + 6, color, 16);
+    if (parsed.ec != std::errc{} || parsed.ptr != value + 6)
+        return std::nullopt;
+
+    return color;
+}
+
 Aquamarine::CDRMBackend::~CDRMBackend() {
     stopCommitThread();
 
     // A public kiosk can leave its scanout in place for the next display owner.
-    const auto* retain        = std::getenv("AQ_DRM_RETAIN_SCANOUT");
-    const bool  disableOutput = !retain || std::string_view(retain) != "1";
+    const auto* retain       = std::getenv("AQ_DRM_RETAIN_SCANOUT");
+    const bool  retainPublic = retain && std::string_view(retain) == "1";
+    const auto  exitColor    = drmColorFromEnvironment("AQ_DRM_EXIT_COLOR");
     // Disconnect can flush pending commits on any connector, so keep them all alive until it completes.
     for (const auto& connector : connectors) {
-        if (connector)
-            connector->disconnect(disableOutput);
+        if (connector) {
+            const bool safeToRetain = exitColor ? paintExitColor(connector, *exitColor) : retainPublic;
+            connector->disconnect(!safeToRetain);
+        }
     }
     connectors.clear();
 
@@ -406,6 +423,47 @@ Aquamarine::CDRMBackend::~CDRMBackend() {
 
     rendererState.renderer.reset();
     rendererState.allocator.reset();
+}
+
+bool Aquamarine::CDRMBackend::paintExitColor(const SP<SDRMConnector>& connector, uint32_t color) {
+    if (!atomic || !connector->crtc || !connector->output || !connector->output->enabledState || !sessionActive())
+        return false;
+
+    const auto& state = connector->output->state->state();
+    const auto& mode  = state.customMode ? state.customMode : state.mode;
+    if (!mode)
+        return false;
+
+    const auto allocator = CDRMDumbAllocator::create(gpu->fd, backend);
+    if (!allocator)
+        return false;
+
+    const auto buffer = allocator->acquire({.size = mode->pixelSize, .format = DRM_FORMAT_XRGB8888, .scanout = true}, nullptr);
+    if (!buffer)
+        return false;
+
+    const auto [pixels, format, bytes] = buffer->beginDataPtr(0);
+    std::fill_n(reinterpret_cast<uint32_t*>(pixels), bytes / sizeof(uint32_t), 0xff000000U | color);
+    buffer->endDataPtr();
+
+    const auto fb = CDRMFB::create(buffer, self, nullptr);
+    if (!fb || fb->dead)
+        return false;
+
+    // Replace both planes in the same blocking commit. A private frame is never
+    // retained if this commit fails.
+    SDRMConnectorCommitData data = {
+        .mainFB      = fb,
+        .outputState = state,
+        .blocking    = true,
+        .enabled     = true,
+        .committed   = COutputState::AQ_OUTPUT_STATE_BUFFER | COutputState::AQ_OUTPUT_STATE_CURSOR_SHAPE,
+    };
+    if (!impl->commit(connector, data))
+        return false;
+
+    log(AQ_LOG_DEBUG, std::format("drm: presenting a public exit color on {}", connector->szName));
+    return true;
 }
 
 bool Aquamarine::CDRMBackend::initCommitThread() {
@@ -1584,6 +1642,11 @@ void Aquamarine::CDRMBackend::onReady() {
             }
         }
     }
+
+    // The output listener can modeset immediately. Initialize the primary
+    // renderer before it allocates a swapchain for the first commit.
+    if (!primary && drmColorFromEnvironment("AQ_DRM_START_COLOR"))
+        updateSecondaryRendererState();
 
     for (auto const& c : connectors) {
         backend->log(AQ_LOG_DEBUG, std::format("drm: onReady: connector {}", c->id));
