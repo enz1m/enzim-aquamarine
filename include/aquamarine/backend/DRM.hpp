@@ -524,6 +524,7 @@ namespace Aquamarine {
         bool     initCommitThread();
         void     stopCommitThread();
         bool     paintExitColor(const Hyprutils::Memory::CSharedPointer<SDRMConnector>& connector, uint32_t color);
+        void     escrowScanout();
         void     cancelAsyncOutput(CDRMOutput* output, bool renewOwner = false);
         void     emitAsyncCommitEvent(Hyprutils::Memory::CSharedPointer<CDRMOutput> output);
         void     flushAsyncCommitEvents();
@@ -574,6 +575,8 @@ namespace Aquamarine {
             Hyprutils::Signal::CHyprSignalListener gpuChange;
             Hyprutils::Signal::CHyprSignalListener gpuRemove;
         } listeners;
+
+        int scanoutEscrowFD = -1;
 
         friend class CBackend;
         friend class CDRMFB;

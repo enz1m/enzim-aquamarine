@@ -23,6 +23,8 @@
 #include <system_error>
 #include <utility>
 #include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <fcntl.h>
 #include <unistd.h>
 extern "C" {
@@ -418,11 +420,60 @@ Aquamarine::CDRMBackend::~CDRMBackend() {
     }
     connectors.clear();
 
+    if (scanoutEscrowFD >= 0) {
+        // The outputs are already settled, so the escrow must not repaint them.
+        send(scanoutEscrowFD, "X", 1, MSG_NOSIGNAL | MSG_DONTWAIT);
+        close(scanoutEscrowFD);
+    }
+
     if (rendererState.allocator)
         rendererState.allocator->destroyBuffers();
 
     rendererState.renderer.reset();
     rendererState.allocator.reset();
+}
+
+void Aquamarine::CDRMBackend::escrowScanout() {
+    // An escrow holds a duplicate of the DRM file. If this process dies without
+    // its teardown, the escrow can still replace a private frame with a public
+    // color before the framebuffers are removed from the display.
+    const auto* path  = std::getenv("AQ_DRM_SCANOUT_ESCROW");
+    auto        color = drmColorFromEnvironment("AQ_DRM_EXIT_COLOR");
+    if (!color)
+        color = drmColorFromEnvironment("AQ_DRM_START_COLOR");
+    if (!path || !color || scanoutEscrowFD >= 0)
+        return;
+
+    sockaddr_un address = {.sun_family = AF_UNIX};
+    if (std::string_view(path).size() >= sizeof(address.sun_path))
+        return;
+    std::strcpy(address.sun_path, path);
+
+    const int socketFD = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+    if (socketFD < 0)
+        return;
+    if (connect(socketFD, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0) {
+        backend->log(AQ_LOG_DEBUG, std::format("drm: scanout escrow unavailable: {}", strerror(errno)));
+        close(socketFD);
+        return;
+    }
+
+    auto   message = std::format("{:06x}", *color);
+    iovec  data    = {.iov_base = message.data(), .iov_len = message.size()};
+    char   control[CMSG_SPACE(sizeof(int))] = {};
+    msghdr header  = {.msg_iov = &data, .msg_iovlen = 1, .msg_control = control, .msg_controllen = sizeof(control)};
+    auto*  rights  = CMSG_FIRSTHDR(&header);
+    rights->cmsg_level = SOL_SOCKET;
+    rights->cmsg_type  = SCM_RIGHTS;
+    rights->cmsg_len   = CMSG_LEN(sizeof(int));
+    std::memcpy(CMSG_DATA(rights), &gpu->fd, sizeof(int));
+    if (sendmsg(socketFD, &header, MSG_NOSIGNAL) != static_cast<ssize_t>(message.size())) {
+        close(socketFD);
+        return;
+    }
+
+    scanoutEscrowFD = socketFD;
+    backend->log(AQ_LOG_DEBUG, std::format("drm: scanout escrow holds {}", gpu->path));
 }
 
 bool Aquamarine::CDRMBackend::paintExitColor(const SP<SDRMConnector>& connector, uint32_t color) {
@@ -1647,6 +1698,9 @@ void Aquamarine::CDRMBackend::onReady() {
     // renderer before it allocates a swapchain for the first commit.
     if (!primary && drmColorFromEnvironment("AQ_DRM_START_COLOR"))
         updateSecondaryRendererState();
+
+    if (!primary)
+        escrowScanout();
 
     for (auto const& c : connectors) {
         backend->log(AQ_LOG_DEBUG, std::format("drm: onReady: connector {}", c->id));
