@@ -391,6 +391,11 @@ std::vector<SP<CDRMBackend>> Aquamarine::CDRMBackend::attempt(SP<CBackend> backe
     return backends;
 }
 
+// Set while a backend without a public frame to keep tears down. Framebuffers
+// are then removed, as closing the DRM file after a crash would, so no frame
+// outlives this process.
+static bool removeFramebuffersOnDrop = false;
+
 std::optional<uint32_t> Aquamarine::drmColorFromEnvironment(const char* key) {
     const auto* value = std::getenv(key);
     if (!value || std::string_view(value).size() != 6)
@@ -411,10 +416,16 @@ Aquamarine::CDRMBackend::~CDRMBackend() {
     const auto* retain       = std::getenv("AQ_DRM_RETAIN_SCANOUT");
     const bool  retainPublic = retain && std::string_view(retain) == "1";
     const auto  exitColor    = drmColorFromEnvironment("AQ_DRM_EXIT_COLOR");
+    // Without a frame to keep, skip the blocking CRTC disable and remove the
+    // framebuffers instead. Unless an escrow holds the DRM file, the next display
+    // owner then starts from the same state as after a crash, without a full
+    // panel power cycle.
+    const bool removeFramebuffers = !exitColor && !retainPublic && scanoutEscrowFD < 0;
+    removeFramebuffersOnDrop      = removeFramebuffers;
     // Disconnect can flush pending commits on any connector, so keep them all alive until it completes.
     for (const auto& connector : connectors) {
         if (connector) {
-            const bool safeToRetain = exitColor ? paintExitColor(connector, *exitColor) : retainPublic;
+            const bool safeToRetain = exitColor ? paintExitColor(connector, *exitColor) : retainPublic || removeFramebuffers;
             connector->disconnect(!safeToRetain);
         }
     }
@@ -3677,7 +3688,7 @@ void Aquamarine::CDRMFB::drop() {
 
     TRACE(backend->backend->log(AQ_LOG_TRACE, std::format("drm: dropping buffer {}", id)));
 
-    int ret = drmModeCloseFB(backend->gpu->fd, id);
+    int ret = removeFramebuffersOnDrop ? -EINVAL : drmModeCloseFB(backend->gpu->fd, id);
     if (ret == -EINVAL)
         ret = drmModeRmFB(backend->gpu->fd, id);
 
