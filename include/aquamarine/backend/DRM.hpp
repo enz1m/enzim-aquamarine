@@ -199,11 +199,12 @@ namespace Aquamarine {
         } legacy;
 
         struct {
-            bool     ownModeID = false;
-            uint32_t modeID    = 0;
-            uint32_t gammaLut  = 0;
-            uint32_t ctm       = 0;
-            uint32_t hdr       = 0;
+            bool     ownModeID  = false;
+            uint32_t modeID     = 0;
+            uint32_t gammaLut   = 0;
+            uint32_t degammaLut = 0;
+            uint32_t ctm        = 0;
+            uint32_t hdr        = 0;
             // true once a real commit has made the kernel CTM match our state.
             bool ctmStateKnown = false;
         } atomic;
@@ -362,6 +363,7 @@ namespace Aquamarine {
         bool                                           init(drmModeConnector* connector);
         void                                           connect(drmModeConnector* connector);
         void                                           disconnect(bool disableOutput = true);
+        bool                                           disableKMS(); // commits a KMS disable directly, bypassing output commits
         Hyprutils::Memory::CSharedPointer<SDRMCRTC>    getCurrentCRTC(const drmModeConnector* connector);
         drmModeModeInfo*                               getCurrentMode();
         IOutput::SParsedEDID                           parseEDID(std::vector<uint8_t> data);
@@ -388,6 +390,7 @@ namespace Aquamarine {
         int32_t                                        refresh       = 0;
         uint32_t                                       possibleCrtcs = 0;
         std::string                                    make, serial, model;
+        std::vector<uint8_t>                           rawEDID; // as of connecting
         bool                                           canDoVrr = false;
 
         STileInfo                                      tileInfo;
@@ -517,7 +520,8 @@ namespace Aquamarine {
         void     scanConnectors(bool probeSinks);
         void     scanLeases();
         void     restoreAfterVT();
-        void     recheckOutputs(bool probeSinks = true);
+        void     recheckOutputs(bool probeSinks = true, bool checkEDID = false);
+        void     connectDeferredOutputs();
         void     recheckCRTCs();
         void     markRedundantTiles();
         void     buildGlFormats(const std::vector<SGLFormat>& fmts);
@@ -560,6 +564,7 @@ namespace Aquamarine {
 
         Hyprutils::Memory::CSharedPointer<CDRMDumbAllocator>          dumbAllocator;
         bool                                                          cpuCopyFallback = false;
+        bool                                                          recheckQueued   = false;
 
         bool                                                          atomic = false;
 

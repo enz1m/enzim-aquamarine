@@ -9,6 +9,7 @@
 #include <sstream>
 #include <optional>
 #include "Shared.hpp"
+#include "../Props.hpp"
 #include "aquamarine/output/Output.hpp"
 
 using namespace Aquamarine;
@@ -97,14 +98,15 @@ bool Aquamarine::CDRMAtomicRequest::restateConnectors(SP<SDRMConnector> self, bo
         add(c->crtc->id, c->crtc->props.values.active, 1);
         add(c->id, c->props.values.crtc_id, c->crtc->id);
 
-        // A head that has not scanned out yet has no buffer to restate; its
-        // existing plane state carries over untouched, which is what we want.
-        if (c->crtc->primary && c->crtc->primary->front) {
+        // A head that has not scanned out yet, or whose buffer is gone, has nothing to restate;
+        // its existing plane state carries over untouched, which is what we want.
+        const auto FRONT = c->crtc->primary ? c->crtc->primary->front : nullptr;
+        if (FRONT && !FRONT->dead && !FRONT->buffer.expired()) {
             // planeProps reads per-connector state off `conn`, so point it at the
             // head we are restating rather than ours.
             const auto saved = conn;
             conn             = c;
-            planeProps(c->crtc->primary, c->crtc->primary->front, c->crtc->id, {}, c->atomic.colorRange);
+            planeProps(c->crtc->primary, FRONT, c->crtc->id, {}, c->atomic.colorRange);
             conn = saved;
         }
 
@@ -178,6 +180,13 @@ void Aquamarine::CDRMAtomicRequest::planeProps(Hyprutils::Memory::CSharedPointer
         return;
     }
 
+    const auto BUFFER = fb->buffer.lock();
+    if (!BUFFER) {
+        backend->log(AQ_LOG_ERROR, std::format("atomic planeProps: buffer for plane {} is gone", plane->id));
+        failed = true;
+        return;
+    }
+
     TRACE(backend->log(AQ_LOG_TRACE,
                        std::format("atomic planeProps: prop blobs: src_x {}, src_y {}, src_w {}, src_h {}, crtc_w {}, crtc_h {}, fb_id {}, crtc_id {}", plane->props.values.src_x,
                                    plane->props.values.src_y, plane->props.values.src_w, plane->props.values.src_h, plane->props.values.crtc_w, plane->props.values.crtc_h,
@@ -186,10 +195,10 @@ void Aquamarine::CDRMAtomicRequest::planeProps(Hyprutils::Memory::CSharedPointer
     // src_ are 16.16 fixed point (lol)
     add(plane->id, plane->props.values.src_x, 0);
     add(plane->id, plane->props.values.src_y, 0);
-    add(plane->id, plane->props.values.src_w, ((uint64_t)fb->buffer->size.x) << 16);
-    add(plane->id, plane->props.values.src_h, ((uint64_t)fb->buffer->size.y) << 16);
-    add(plane->id, plane->props.values.crtc_w, (uint32_t)fb->buffer->size.x);
-    add(plane->id, plane->props.values.crtc_h, (uint32_t)fb->buffer->size.y);
+    add(plane->id, plane->props.values.src_w, sc<uint64_t>(BUFFER->size.x) << 16U);
+    add(plane->id, plane->props.values.src_h, sc<uint64_t>(BUFFER->size.y) << 16U);
+    add(plane->id, plane->props.values.crtc_w, sc<uint32_t>(BUFFER->size.x));
+    add(plane->id, plane->props.values.crtc_h, sc<uint32_t>(BUFFER->size.y));
     add(plane->id, plane->props.values.fb_id, fb->id);
     add(plane->id, plane->props.values.crtc_id, crtc);
 
@@ -267,6 +276,18 @@ void Aquamarine::CDRMAtomicRequest::addConnector(Hyprutils::Memory::CSharedPoint
             // even when in DS, we should not change the max_bpc to 8, as this will cause a modeset / flicker when going in / out of DS.
             const uint64_t WANTED = STATE.maxBpc ? STATE.maxBpc : connector->maxBpcBounds.at(1);
             newMaxBpc             = std::clamp<uint64_t>(WANTED, connector->maxBpcBounds.at(0), connector->maxBpcBounds.at(1));
+
+            // max_bpc is only an upper bound, and lowering it forces a full modeset on some drivers (i915).
+            // Without a mode change, keep a higher value already in place, e.g. the firmware's on takeover.
+            if (!modeDiffers) {
+                uint64_t current = connector->atomic.maxBpc;
+                if (!connector->atomic.propsCached && !getDRMProp(connector->backend->gpu->fd, connector->id, connector->props.values.max_bpc, &current))
+                    current = 0;
+
+                if (current > newMaxBpc && current <= connector->maxBpcBounds.at(1))
+                    newMaxBpc = current;
+            }
+
             if (forceConnProps || connector->atomic.maxBpc != newMaxBpc) {
                 add(connector->id, connector->props.values.max_bpc, newMaxBpc);
                 maxBpcEmitted = true;
@@ -439,7 +460,10 @@ void Aquamarine::CDRMAtomicRequest::rollback(SDRMConnectorCommitData& data) {
     conn->crtc->atomic.ownModeID = true;
     if (data.atomic.blobbed)
         rollbackBlob(&conn->crtc->atomic.modeID, data.atomic.modeBlob);
+    else
+        destroyBlob(data.atomic.modeBlob);
     rollbackBlob(&conn->crtc->atomic.gammaLut, data.atomic.gammaLut);
+    rollbackBlob(&conn->crtc->atomic.degammaLut, data.atomic.degammaLut);
     rollbackBlob(&conn->crtc->atomic.ctm, data.atomic.ctmBlob);
     rollbackBlob(&conn->crtc->atomic.hdr, data.atomic.hdrBlob);
     destroyBlob(data.atomic.fbDamage);
@@ -455,7 +479,10 @@ void Aquamarine::CDRMAtomicRequest::apply(SDRMConnectorCommitData& data) {
     conn->crtc->atomic.ownModeID = true;
     if (data.atomic.blobbed)
         commitBlob(&conn->crtc->atomic.modeID, data.atomic.modeBlob);
+    else
+        destroyBlob(data.atomic.modeBlob);
     commitBlob(&conn->crtc->atomic.gammaLut, data.atomic.gammaLut);
+    commitBlob(&conn->crtc->atomic.degammaLut, data.atomic.degammaLut);
     commitBlob(&conn->crtc->atomic.ctm, data.atomic.ctmBlob);
     commitBlob(&conn->crtc->atomic.hdr, data.atomic.hdrBlob);
     destroyBlob(data.atomic.fbDamage);

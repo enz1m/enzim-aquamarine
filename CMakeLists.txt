@@ -30,7 +30,7 @@ pkg_check_modules(
   libinput>=1.26.0
   wayland-client
   wayland-protocols
-  hyprutils>=0.8.0
+  hyprutils>=0.10.2
   pixman-1
   libdrm
   gbm
@@ -77,6 +77,10 @@ pkg_check_modules(epoll IMPORTED_TARGET epoll-shim)
 if(NOT HAS_TIMERFD AND epoll_FOUND)
   target_link_libraries(aquamarine PkgConfig::epoll)
 endif()
+
+# Bind our own calls to our own functions. Otherwise a host exporting a symbol
+# with the same name would interpose it.
+target_link_options(aquamarine PRIVATE -Wl,-Bsymbolic-functions)
 
 # Protocols
 pkg_get_variable(WAYLAND_PROTOCOLS_DIR wayland-protocols pkgdatadir)

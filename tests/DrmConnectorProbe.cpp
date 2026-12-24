@@ -13,6 +13,7 @@
 #include <sys/sysmacros.h>
 #include <unistd.h>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 #include <libudev.h>
 extern "C" {
@@ -47,6 +48,7 @@ namespace {
 
     std::unordered_map<int, Card*> cards;
     dev_t                         hotplugDevice;
+    bool                          hotplugPending = false;
 
     void require(bool result, const char* message) {
         if (!result)
@@ -153,8 +155,13 @@ namespace {
         }
 
         void hotplug(unsigned index) {
-            hotplugDevice = makedev(226, index);
+            hotplugDevice  = makedev(226, index);
+            hotplugPending = true;
+            // run only the recheck this hotplug queues
+            auto queued = std::exchange(backend->idle.pending, {});
             backend->session->dispatchUdevEvents();
+            backend->dispatchIdle();
+            backend->idle.pending = std::move(queued);
         }
     };
 }
@@ -184,7 +191,9 @@ extern "C" drmModeConnectorPtr drmModeGetConnectorCurrent(int fd, uint32_t conne
     return &sink.current;
 }
 
-extern "C" udev_device* udev_monitor_receive_device(udev_monitor* monitor) { return reinterpret_cast<udev_device*>(monitor); }
+extern "C" udev_device* udev_monitor_receive_device(udev_monitor* monitor) {
+    return std::exchange(hotplugPending, false) ? reinterpret_cast<udev_device*>(monitor) : nullptr;
+}
 extern "C" udev_device* udev_device_unref(udev_device*) { return nullptr; }
 extern "C" const char* udev_device_get_sysname(udev_device*) { return "card0"; }
 extern "C" const char* udev_device_get_devnode(udev_device*) { return "/dev/dri/card0"; }

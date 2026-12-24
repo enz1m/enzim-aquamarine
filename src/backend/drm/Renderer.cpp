@@ -291,7 +291,7 @@ std::optional<std::vector<std::pair<uint64_t, bool>>> CDRMRenderer::getModsForFo
     mods.resize(len);
     external.resize(len);
 
-    if (!proc.eglQueryDmaBufModifiersEXT(egl.display, format, len, mods.data(), external.data(), &len) || len < 0 || len > static_cast<EGLint>(mods.size())) {
+    if (!proc.eglQueryDmaBufModifiersEXT(egl.display, format, len, mods.data(), external.data(), &len) || len < 0 || len > sc<EGLint>(mods.size())) {
         backend->log(AQ_LOG_ERROR, std::format("EGL: eglQueryDmaBufModifiersEXT failed for format {}", fourccToName(format)));
         return std::nullopt;
     }
@@ -330,7 +330,7 @@ bool CDRMRenderer::initDRMFormats() {
     }
     formats.resize(len);
 
-    if (!proc.eglQueryDmaBufFormatsEXT(egl.display, len, formats.data(), &len) || len < 0 || len > static_cast<EGLint>(formats.size())) {
+    if (!proc.eglQueryDmaBufFormatsEXT(egl.display, len, formats.data(), &len) || len < 0 || len > sc<EGLint>(formats.size())) {
         backend->log(AQ_LOG_ERROR, "EGL: Failed to query formats");
         return false;
     }
@@ -1212,6 +1212,10 @@ CDRMRenderer::SBlitResult CDRMRenderer::blit(SP<IBuffer> from, SP<IBuffer> to, S
     // when we pass buffers between gpus we should always use explicit sync,
     // as implicit is not guaranteed at all
     int explicitFD = recreateBlitSync();
+
+    // without a fence nothing guarantees the blit was even submitted
+    if (explicitFD < 0)
+        GLCALL(glFinish());
 
     GLCALL(glBindFramebuffer(GL_FRAMEBUFFER, 0));
     GLCALL(glBindRenderbuffer(GL_RENDERBUFFER, 0));

@@ -24,7 +24,7 @@ static const std::string AQ_UNKNOWN_DEVICE_NAME = "UNKNOWN";
 // we can't really do better with libseat/libinput logs
 // because they don't allow us to pass "data" or anything...
 // Nobody should create multiple backends anyways really
-Hyprutils::Memory::CSharedPointer<CBackend> backendInUse;
+static Hyprutils::Memory::CWeakPointer<CBackend> backendInUse;
 
 //
 static Aquamarine::eBackendLogLevel logLevelFromLibseat(libseat_log_level level) {
@@ -47,7 +47,8 @@ static Aquamarine::eBackendLogLevel logLevelFromLibinput(libinput_log_priority l
 }
 
 static void libseatLog(libseat_log_level level, const char* fmt, va_list args) {
-    if (!backendInUse)
+    const auto BACKEND = backendInUse.lock();
+    if (!BACKEND)
         return;
 
     static char string[1024];
@@ -57,11 +58,12 @@ static void libseatLog(libseat_log_level level, const char* fmt, va_list args) {
     for (int len = strlen(string); len > 0 && string[len - 1] == '\n'; --len)
         string[len - 1] = '\0';
 
-    backendInUse->log(logLevelFromLibseat(level), std::format("[libseat] {}", string));
+    BACKEND->log(logLevelFromLibseat(level), std::format("[libseat] {}", string));
 }
 
 static void libinputLog(libinput*, libinput_log_priority level, const char* fmt, va_list args) {
-    if (!backendInUse)
+    const auto BACKEND = backendInUse.lock();
+    if (!BACKEND)
         return;
 
     static char string[1024];
@@ -71,7 +73,7 @@ static void libinputLog(libinput*, libinput_log_priority level, const char* fmt,
     for (int len = strlen(string); len > 0 && string[len - 1] == '\n'; --len)
         string[len - 1] = '\0';
 
-    backendInUse->log(logLevelFromLibinput(level), std::format("[libinput] {}", string));
+    BACKEND->log(logLevelFromLibinput(level), std::format("[libinput] {}", string));
 }
 
 // ------------ Libseat
@@ -134,7 +136,7 @@ static const libinput_interface libinputListener = {
 Aquamarine::CSessionDevice::CSessionDevice(Hyprutils::Memory::CSharedPointer<CSession> session_, const std::string& path_) : path(path_), session(session_) {
     deviceID = libseat_open_device(session->libseatHandle, path.c_str(), &fd);
     if (deviceID < 0) {
-        session->backend->log(AQ_LOG_ERROR, std::format("libseat: Couldn't open device at {}", path_));
+        session->backend->log(AQ_LOG_ERROR, std::format("libseat: Couldn't open device at {}: {}", path_, strerror(errno)));
         return;
     }
 
@@ -286,6 +288,9 @@ void Aquamarine::CSessionDevice::resolveMatchingRenderNode(udev_device* cardDevi
 
 SP<CSessionDevice> Aquamarine::CSessionDevice::openIfKMS(SP<CSession> session_, const std::string& path_) {
     auto dev = makeShared<CSessionDevice>(session_, path_);
+    if (dev->deviceID < 0)
+        return nullptr;
+
     if (envEnabled("AQ_NO_KMS_REQUIREMENT") || dev->supportsKMS())
         return dev;
     return nullptr;
@@ -413,75 +418,75 @@ void Aquamarine::CSession::dispatchUdevEvents() {
     if (!udevHandle || !udevMonitor)
         return;
 
-    auto device = udev_monitor_receive_device(udevMonitor);
+    // drain everything queued, hotplugs tend to come in bursts
+    while (auto device = udev_monitor_receive_device(udevMonitor)) {
+        auto sysname = udev_device_get_sysname(device);
+        auto devnode = udev_device_get_devnode(device);
+        auto action  = udev_device_get_action(device);
 
-    if (!device)
-        return;
+        backend->log(AQ_LOG_DEBUG, std::format("udev: new udev {} event for {}", action ? action : "unknown", sysname ? sysname : "unknown"));
 
-    auto sysname = udev_device_get_sysname(device);
-    auto devnode = udev_device_get_devnode(device);
-    auto action  = udev_device_get_action(device);
-
-    backend->log(AQ_LOG_DEBUG, std::format("udev: new udev {} event for {}", action ? action : "unknown", sysname ? sysname : "unknown"));
-
-    if (!isDRMCard(sysname) || !action || !devnode) {
-        udev_device_unref(device);
-        return;
-    }
-
-    dev_t              deviceNum = udev_device_get_devnum(device);
-    SP<CSessionDevice> sessionDevice;
-    for (auto const& sDev : sessionDevices) {
-        if (sDev->dev == deviceNum) {
-            sessionDevice = sDev;
-            break;
-        }
-    }
-
-    if (!sessionDevice && action == std::string{"add"}) {
-        backend->onNewGpu(devnode);
-        udev_device_unref(device);
-        return;
-    }
-
-    if (!sessionDevice) {
-        udev_device_unref(device);
-        return;
-    }
-
-    if (action == std::string{"add"})
-        events.addDrmCard.emit(SAddDrmCardEvent{.path = devnode});
-    else if (action == std::string{"change"}) {
-        backend->log(AQ_LOG_DEBUG, std::format("udev: DRM device {} changed", sysname ? sysname : "unknown"));
-
-        CSessionDevice::SChangeEvent event;
-
-        //
-        auto prop = udev_device_get_property_value(device, "HOTPLUG");
-        if (prop && prop == std::string{"1"}) {
-            event.type = CSessionDevice::AQ_SESSION_EVENT_CHANGE_HOTPLUG;
-
-            prop = udev_device_get_property_value(device, "CONNECTOR");
-            if (prop)
-                event.hotplug.connectorID = std::stoull(prop);
-
-            prop = udev_device_get_property_value(device, "PROPERTY");
-            if (prop)
-                event.hotplug.propID = std::stoull(prop);
-        } else if (prop = udev_device_get_property_value(device, "LEASE"); prop && prop == std::string{"1"}) {
-            event.type = CSessionDevice::AQ_SESSION_EVENT_CHANGE_LEASE;
-        } else {
-            backend->log(AQ_LOG_DEBUG, std::format("udev: DRM device {} change event unrecognized", sysname ? sysname : "unknown"));
+        if (!isDRMCard(sysname) || !action || !devnode) {
+            udev_device_unref(device);
+            continue;
         }
 
-        sessionDevice->events.change.emit(event);
-    } else if (action == std::string{"remove"}) {
-        backend->log(AQ_LOG_DEBUG, std::format("udev: DRM device {} removed", sysname ? sysname : "unknown"));
-        sessionDevice->events.remove.emit();
-        std::erase_if(sessionDevices, [sessionDevice](const auto& sd) { return sd == sessionDevice; });
-    }
+        dev_t              deviceNum = udev_device_get_devnum(device);
+        SP<CSessionDevice> sessionDevice;
+        for (auto const& sDev : sessionDevices) {
+            if (sDev->dev == deviceNum) {
+                sessionDevice = sDev;
+                break;
+            }
+        }
 
-    udev_device_unref(device);
+        if (!sessionDevice && action == std::string{"add"}) {
+            backend->onNewGpu(devnode);
+            udev_device_unref(device);
+            continue;
+        }
+
+        if (!sessionDevice) {
+            udev_device_unref(device);
+            continue;
+        }
+
+        if (action == std::string{"add"})
+            events.addDrmCard.emit(SAddDrmCardEvent{.path = devnode});
+        else if (action == std::string{"change"}) {
+            backend->log(AQ_LOG_DEBUG, std::format("udev: DRM device {} changed", sysname ? sysname : "unknown"));
+
+            CSessionDevice::SChangeEvent event;
+
+            //
+            auto prop = udev_device_get_property_value(device, "HOTPLUG");
+            if (prop && prop == std::string{"1"}) {
+                event.type = CSessionDevice::AQ_SESSION_EVENT_CHANGE_HOTPLUG;
+
+                prop = udev_device_get_property_value(device, "CONNECTOR");
+                if (prop)
+                    event.hotplug.connectorID = std::stoull(prop);
+
+                prop = udev_device_get_property_value(device, "PROPERTY");
+                if (prop)
+                    event.hotplug.propID = std::stoull(prop);
+            } else if (prop = udev_device_get_property_value(device, "LEASE"); prop && prop == std::string{"1"}) {
+                event.type = CSessionDevice::AQ_SESSION_EVENT_CHANGE_LEASE;
+            } else {
+                backend->log(AQ_LOG_DEBUG, std::format("udev: DRM device {} change event unrecognized, ignoring", sysname ? sysname : "unknown"));
+                udev_device_unref(device);
+                continue;
+            }
+
+            sessionDevice->events.change.emit(event);
+        } else if (action == std::string{"remove"}) {
+            backend->log(AQ_LOG_DEBUG, std::format("udev: DRM device {} removed", sysname ? sysname : "unknown"));
+            sessionDevice->events.remove.emit();
+            std::erase_if(sessionDevices, [sessionDevice](const auto& sd) { return sd == sessionDevice; });
+        }
+
+        udev_device_unref(device);
+    }
 }
 
 void Aquamarine::CSession::dispatchLibinputEvents() {
