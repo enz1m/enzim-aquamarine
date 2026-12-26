@@ -40,6 +40,9 @@ bool Aquamarine::CDRMLegacyImpl::commitInternal(Hyprutils::Memory::CSharedPointe
     const auto clearCursor   = [&] {
         if (!drmModeSetCursor(connector->backend->gpu->fd, connector->crtc->id, 0, 0, 0))
             return true;
+        // Drivers without a cursor plane or legacy cursor hooks report ENXIO.
+        if (!connector->crtc->cursor && errno == ENXIO)
+            return true;
         connector->backend->backend->log(AQ_LOG_ERROR, "legacy drm: cursor null failed");
         return false;
     };

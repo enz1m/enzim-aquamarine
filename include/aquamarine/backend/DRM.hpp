@@ -272,6 +272,7 @@ namespace Aquamarine {
       private:
         CDRMOutput(const std::string& name_, Hyprutils::Memory::CWeakPointer<CDRMBackend> backend_, Hyprutils::Memory::CSharedPointer<SDRMConnector> connector_);
 
+        uint64_t bufferGeneration() const;
         bool commitState(bool onlyTest = false);
         bool prepareAsyncCommitData(const COutputState::CSnapshot& snapshot, SDRMConnectorCommitData& data, Hyprutils::OS::CFileDescriptor& mgpuFence, bool& mgpuAcquired,
                                     bool& requiresSync);
@@ -291,6 +292,13 @@ namespace Aquamarine {
         uint64_t                                                           asyncOwnerID = 0, pendingAsyncCommit = 0;
         bool                                                               asyncCommitEventPending = false;
         Hyprutils::Memory::CAtomicSharedPointer<CDRMCursorPositionMailbox> cursorMailbox;
+
+        std::chrono::steady_clock::time_point                              recoveryAt       = {};
+        unsigned                                                           recoveryAttempts = 0;
+        std::optional<uint64_t>                                            recoveryBufferGeneration;
+        bool                                                               recoveringScanout = false;
+        bool                                                               retryFrame        = false;
+        std::optional<uintptr_t>                                           modesetFlip;
 
         friend class CDRMAtomicRequest;
         friend struct SDRMConnector;
@@ -519,6 +527,9 @@ namespace Aquamarine {
         bool     shouldBlit();
         void     scanConnectors(bool probeSinks);
         void     scanLeases();
+        bool     canRecover(const SDRMConnector& c);
+        void     armRecovery();
+        void     retryScanout();
         void     restoreAfterVT();
         void     recheckOutputs(bool probeSinks = true, bool checkEDID = false);
         void     connectDeferredOutputs();
@@ -580,6 +591,8 @@ namespace Aquamarine {
             Hyprutils::Signal::CHyprSignalListener gpuChange;
             Hyprutils::Signal::CHyprSignalListener gpuRemove;
         } listeners;
+
+        Hyprutils::OS::CFileDescriptor recoveryTimer;
 
         int scanoutEscrowFD = -1;
 

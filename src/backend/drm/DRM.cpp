@@ -6,6 +6,7 @@
 #include <aquamarine/backend/drm/Atomic.hpp>
 #include <aquamarine/allocator/GBM.hpp>
 #include <aquamarine/allocator/DRMDumb.hpp>
+#include <bit>
 #include <charconv>
 #include <cstdint>
 #include <cstdlib>
@@ -24,6 +25,7 @@
 #include <utility>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/timerfd.h>
 #include <sys/un.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -68,6 +70,7 @@ static bool shouldSubmitCTM(SP<SDRMConnector> connector, const COutputState::SIn
 }
 
 Aquamarine::CDRMBackend::CDRMBackend(SP<CBackend> backend_) : backend(backend_) {
+    recoveryTimer             = Hyprutils::OS::CFileDescriptor{timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK)};
     listeners.sessionActivate = backend->session->events.changeActive.listen([this] {
         if (backend->session->active) {
             // session got activated, we need to restore
@@ -81,6 +84,7 @@ Aquamarine::CDRMBackend::CDRMBackend(SP<CBackend> backend_) : backend(backend_) 
                 }
                 connector->invalidateFrame();
             }
+        armRecovery();
     });
 }
 
@@ -836,6 +840,9 @@ void Aquamarine::CDRMBackend::restoreAfterVT() {
             continue;
         }
 
+        if (c->output->recoveringScanout)
+            continue;
+
         auto&                   STATE = c->output->state->state();
 
         SDRMConnectorCommitData data = {
@@ -1203,7 +1210,8 @@ void Aquamarine::CDRMBackend::recheckCRTCs() {
         }
 
         // disabled outputs release their CRTCs so active outputs get priority
-        if (c->crtc && c->status == DRM_MODE_CONNECTED && c->output && !c->output->enabledState && !(c->output->privateScanout && c->output->state->state().enabled)) {
+        if (c->crtc && c->status == DRM_MODE_CONNECTED && c->output && !c->output->enabledState &&
+            !((c->output->privateScanout || c->output->recoveringScanout) && c->output->state->state().enabled)) {
             backend->log(AQ_LOG_DEBUG, std::format("drm: {} is disabled, releasing crtc {}", c->szName, c->crtc->id));
             c->setCRTC(nullptr);
         }
@@ -1643,9 +1651,89 @@ bool Aquamarine::CDRMBackend::start() {
 
 std::vector<Hyprutils::Memory::CSharedPointer<SPollFD>> Aquamarine::CDRMBackend::pollFDs() {
     std::vector<SP<SPollFD>> fds = {makeShared<SPollFD>(gpu->fd, [this]() { dispatchEvents(); })};
+    if (recoveryTimer.isValid())
+        fds.emplace_back(makeShared<SPollFD>(recoveryTimer.get(), [this]() { retryScanout(); }));
     if (commitThread)
         fds.emplace_back(makeShared<SPollFD>(commitThread->completionFD(), [this]() { dispatchCommitResults(); }));
     return fds;
+}
+
+bool Aquamarine::CDRMBackend::canRecover(const SDRMConnector& c) {
+    return c.output && (c.output->recoveringScanout || c.output->modesetFlip) && c.output->state->state().enabled && c.status == DRM_MODE_CONNECTED && c.crtc && !c.output->lease &&
+        sessionActive();
+}
+
+void Aquamarine::CDRMBackend::armRecovery() {
+    if (!recoveryTimer.isValid())
+        return;
+
+    using namespace std::chrono;
+    const auto NOW  = steady_clock::now();
+    auto       next = steady_clock::time_point::max();
+    for (const auto& c : connectors) {
+        if (!canRecover(*c))
+            continue;
+
+        auto& deadline = c->output->recoveryAt;
+        if (deadline == steady_clock::time_point{})
+            deadline = NOW + milliseconds(250);
+        next = std::min(next, deadline);
+    }
+
+    itimerspec timeout = {};
+    if (next != steady_clock::time_point::max()) {
+        const auto NS    = std::max<int64_t>(1, duration_cast<nanoseconds>(next - NOW).count());
+        timeout.it_value = {NS / 1000000000, NS % 1000000000};
+    }
+    if (timerfd_settime(recoveryTimer.get(), 0, &timeout, nullptr))
+        log(AQ_LOG_ERROR, "drm: failed to arm scanout recovery");
+}
+
+void Aquamarine::CDRMBackend::retryScanout() {
+    uint64_t expirations = 0;
+    if (read(recoveryTimer.get(), &expirations, sizeof(expirations)) < 0)
+        return;
+
+    const auto NOW = std::chrono::steady_clock::now();
+    for (const auto& c : connectors) {
+        if (!canRecover(*c) || c->output->recoveryAt > NOW)
+            continue;
+
+        const auto out        = c->output;
+        out->recoveryAttempts = std::min(out->recoveryAttempts + 1, 3U);
+        out->recoveryAt       = NOW + (out->recoveryAttempts < 3 ? std::chrono::milliseconds(250) : std::chrono::seconds(2));
+        if (out->modesetFlip) {
+            // A completed flip does not guarantee that the CRTC stayed enabled.
+            const auto CRTC = drmModeGetCrtc(gpu->fd, c->crtc->id);
+            const bool OFF  = CRTC && !CRTC->mode_valid;
+            if (CRTC)
+                drmModeFreeCrtc(CRTC);
+
+            const bool STALLED = c->crtc->pendingFlip.id == out->modesetFlip;
+            if ((STALLED || OFF) && out->privateScanout)
+                continue;
+            out->modesetFlip.reset();
+            if (STALLED || OFF) {
+                if (STALLED)
+                    c->invalidateFrame();
+                out->recoveringScanout = true;
+            }
+        }
+        if (!out->recoveringScanout) {
+            out->recoveryAt       = {};
+            out->recoveryAttempts = 0;
+            continue;
+        }
+
+        if (out->privateScanout)
+            continue;
+
+        // Only the compositor can supply a fresh frame after the privacy cover drops.
+        out->retryFrame = true;
+        out->scheduleFrame(IOutput::AQ_SCHEDULE_NEEDS_FRAME);
+        out->retryFrame = false;
+    }
+    armRecovery();
 }
 
 int Aquamarine::CDRMBackend::drmFD() {
@@ -2580,6 +2668,18 @@ void Aquamarine::SDRMConnector::applyCommit(SDRMConnectorCommitData& data) {
     const bool wasEnabled   = output->enabledState;
     output->enabledState    = data.enabled;
     output->scanoutDisabled = !data.enabled;
+    output->recoveringScanout = !data.enabled && output->privateScanout && output->state->state().enabled;
+    if (data.modeset) {
+        output->modesetFlip = data.enabled ? std::optional{crtc->pendingFlip.id.value_or(0)} : std::nullopt;
+        if (data.enabled) {
+            // Every modeset gets the full time to present; an older deadline would call its flip lost.
+            output->recoveryAt = std::chrono::steady_clock::now() + (output->recoveryAttempts < 3 ? std::chrono::milliseconds(250) : std::chrono::seconds(2));
+        } else if (!output->recoveringScanout) {
+            output->recoveryAt       = {};
+            output->recoveryAttempts = 0;
+        }
+        backend->armRecovery();
+    }
 
     if (!output->enabledState)
         invalidateFrame();
@@ -2640,6 +2740,8 @@ void Aquamarine::SDRMConnector::setCRTC(SP<SDRMCRTC> newCRTC) {
     invalidateFrame();
 
     crtc = newCRTC;
+    if (output && (output->recoveringScanout || output->modesetFlip))
+        backend->armRecovery();
     if (!crtc && output)
         output->scanoutDisabled = true;
 }
@@ -2871,6 +2973,10 @@ bool Aquamarine::CDRMOutput::prepareAsyncCommitData(const COutputState::CSnapsho
     return true;
 }
 
+uint64_t Aquamarine::CDRMOutput::bufferGeneration() const {
+    return state->propertyGenerations.at(std::countr_zero(uint32_t{COutputState::AQ_OUTPUT_STATE_BUFFER}));
+}
+
 bool Aquamarine::CDRMOutput::commitState(bool onlyTest) {
     if (!onlyTest && !allowsPrivateCommit(state->state()))
         return false;
@@ -2892,6 +2998,12 @@ bool Aquamarine::CDRMOutput::commitState(bool onlyTest) {
     const auto     SNAPSHOT  = state->snapshot();
     const auto&    STATE     = SNAPSHOT.state();
     const uint32_t COMMITTED = STATE.committed;
+
+    if (recoveringScanout && !privateScanout && !onlyTest && STATE.enabled) {
+        // A failed private commit leaves both its buffer and its committed bit set.
+        if (!(COMMITTED & COutputState::AQ_OUTPUT_STATE_BUFFER) || !recoveryBufferGeneration || *recoveryBufferGeneration == bufferGeneration())
+            return false;
+    }
 
     if (SNAPSHOT.error()) {
         backend->backend->log(AQ_LOG_ERROR, std::format("drm: Failed to duplicate explicit input fence: {}", strerror(SNAPSHOT.error())));
@@ -2953,7 +3065,7 @@ bool Aquamarine::CDRMOutput::commitState(bool onlyTest) {
     const bool FORMAT_ONLY_FLIP = backend->atomic && enabledState && STATE.enabled && !lastCommitNoBuffer && (COMMITTED & COutputState::AQ_OUTPUT_STATE_FORMAT) &&
         (COMMITTED & COutputState::AQ_OUTPUT_STATE_BUFFER) && STATE.buffer && !(COMMITTED & MODESET_PROPERTIES);
 
-    const bool NEEDS_RECONFIG = (SNAPSHOT.needsReconfig() && !FORMAT_ONLY_FLIP) || (privateScanout && STATE.enabled != enabledState);
+    const bool NEEDS_RECONFIG = (SNAPSHOT.needsReconfig() && !FORMAT_ONLY_FLIP) || (privateScanout && STATE.enabled != enabledState) || (recoveringScanout && STATE.enabled);
 
     const bool BLOCKING = NEEDS_RECONFIG || !(COMMITTED & COutputState::eOutputStateProperties::AQ_OUTPUT_STATE_BUFFER);
 
@@ -3223,6 +3335,10 @@ bool Aquamarine::CDRMOutput::commitState(bool onlyTest) {
             connector->commitTainted = true;
     }
 
+    if (!onlyTest && !ok && (NEEDS_RECONFIG || privateScanout || !enabledState) && STATE.enabled && !recoveringScanout) {
+        recoveringScanout = true;
+        backend->armRecovery();
+    }
     if (onlyTest || !ok)
         return ok;
 
@@ -3408,7 +3524,10 @@ void Aquamarine::CDRMOutput::scheduleFrame(const scheduleFrameReason reason) {
                                             connector->sched.frameInFlight(), connector->sched.frameScheduled())));
     needsFrame = true;
 
-    if (!enabledState && !(privateScanout && state->state().enabled))
+    if (recoveringScanout && !privateScanout && !retryFrame && backend->recoveryTimer.isValid())
+        return;
+
+    if (!enabledState && !((privateScanout || recoveringScanout) && state->state().enabled))
         return;
 
     // a scheduleFrame mid frame, reschedule one more.
@@ -3424,15 +3543,19 @@ void Aquamarine::CDRMOutput::scheduleFrame(const scheduleFrameReason reason) {
 
     if (!frameIdle) {
         frameIdle = makeShared<std::function<void(void)>>([this, self_ = self, backend_ = backend]() {
-            if (!self_)
+            const auto OUTPUT = self_.lock();
+            if (!OUTPUT)
                 return;
 
             connector->sched.setFrameScheduled(false);
             if (connector->sched.frameInFlight() || connector->sched.frameRunning())
                 return;
 
+            if (recoveringScanout && !privateScanout)
+                recoveryBufferGeneration = bufferGeneration();
             CFrameRunningGuard frameRunning(connector->sched);
             connector->sched.frameReady.emit();
+            recoveryBufferGeneration.reset();
 
             // above frame scheduled, and then committed, remove the idle frame. the pageflip will emit the frame.
             if (backend_ && backend_->backend && connector->sched.frameScheduled() && connector->sched.frameInFlight()) {
@@ -3523,7 +3646,7 @@ uint32_t Aquamarine::CDRMOutput::commitCapabilities() const {
 }
 
 Aquamarine::IOutput::SCommitSubmission Aquamarine::CDRMOutput::commitAsync(const SCommitOptions& options) {
-    if (privateScanout || !enabledState)
+    if (privateScanout || recoveringScanout || !enabledState)
         return {.error = ENOTSUP};
 
     const auto CAPABILITIES = commitCapabilities();
@@ -4004,6 +4127,7 @@ SP<CDRMLease> Aquamarine::CDRMLease::create(std::vector<SP<IOutput>> outputs) {
     for (auto const& o : lease->outputs) {
         o->lease = lease;
     }
+    backend->armRecovery();
 
     lease->leaseFD = leaseFD;
     lease->backend = backend;
@@ -4030,5 +4154,11 @@ void Aquamarine::CDRMLease::terminate() {
 }
 
 void Aquamarine::CDRMLease::destroy() {
+    for (const auto& out : outputs) {
+        if (out && out->lease.lock().get() == this)
+            out->lease.reset();
+    }
+    if (backend)
+        backend->armRecovery();
     events.destroy.emit();
 }
